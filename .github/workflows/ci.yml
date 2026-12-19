@@ -108,8 +108,20 @@ jobs:
           fail-on: warning
           upload-report: "false"
           job-summary: "false"
+      - name: E-mail switched on without SMTP settings warns, never fails
+        id: email
+        uses: ./
+        with:
+          rules-dir: examples/rules
+          validate-dir: examples/validate
+          custom-modules-dir: examples/custom-modules
+          upload-report: "false"
+          job-summary: "false"
+          email: "true"
+          email-to: ci@example.invalid
       - name: Check
         env:
+          EMAIL_STATUS: ${{ steps.email.outputs.status }}
           SECOND_OUTCOME: ${{ steps.second.outcome }}
           SECOND_STATUS: ${{ steps.second.outputs.status }}
           TYPO_OUTCOME: ${{ steps.typo.outcome }}
@@ -117,7 +129,7 @@ jobs:
           echo "second: $SECOND_OUTCOME $SECOND_STATUS; typo: $TYPO_OUTCOME"
           test "$SECOND_OUTCOME" = "failure" && test "$SECOND_STATUS" = "NO_REPORT"
           test "$TYPO_OUTCOME" = "failure"
-          test ! -e elastalert2-validation/validation-report.json
+          test "$EMAIL_STATUS" = "PASSED"
 
   release-pins:
     name: Reusable workflow pins this release

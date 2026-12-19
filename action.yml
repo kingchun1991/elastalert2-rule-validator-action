@@ -60,14 +60,17 @@ inputs:
   debug:
     description: Print commands, exit codes and output snippets.
     default: "false"
+  email:
+    description: "Send the report by e-mail: false (default) or true. No SMTP relay is needed otherwise: the job summary, the annotations and the report artifact carry the full result. When true, set email-to, email-from and smtp-host (a warning names what is missing); the e-mail never changes the validation result."
+    default: "false"
   email-to:
-    description: Optional. Comma-separated recipients of the report e-mail. Also needs email-from and smtp-host; a warning says so when one is missing.
+    description: Recipients of the report e-mail, comma-separated. Used when email is true.
     default: ""
   email-from:
-    description: Sender of the report e-mail.
+    description: Sender of the report e-mail. Used when email is true.
     default: ""
   smtp-host:
-    description: SMTP relay host. GitHub-hosted runners block port 25.
+    description: SMTP relay host. Used when email is true. GitHub-hosted runners block port 25.
     default: ""
   smtp-port:
     description: SMTP port.
@@ -76,10 +79,10 @@ inputs:
     description: Use STARTTLS.
     default: "true"
   smtp-username:
-    description: SMTP user (pass a secret).
+    description: SMTP user (pass a secret). Optional.
     default: ""
   smtp-password:
-    description: SMTP password (pass a secret).
+    description: SMTP password (pass a secret). Optional.
     default: ""
 
 outputs:
@@ -106,10 +109,17 @@ runs:
       shell: bash
       env:
         FAIL_ON: ${{ inputs.fail-on }}
+        EMAIL: ${{ inputs.email }}
+        EMAIL_TO: ${{ inputs.email-to }}
       run: |
         case "$FAIL_ON" in
           error|warn|never) ;;
           *) echo "::error title=ElastAlert2 rule validation::fail-on must be error, warn or never (got '$FAIL_ON')"; exit 1 ;;
+        esac
+        case "$EMAIL" in
+          true) ;;
+          false) if [ -n "$EMAIL_TO" ]; then echo "::notice title=Report e-mail::email-to is set but email is false, so no e-mail is sent"; fi ;;
+          *) echo "::error title=ElastAlert2 rule validation::email must be true or false (got '$EMAIL')"; exit 1 ;;
         esac
 
     - name: Validate rules (ElastAlert2 image, network off)
@@ -169,9 +179,10 @@ runs:
         if-no-files-found: ignore
 
     - name: E-mail the report
-      if: inputs.email-to != ''
+      if: inputs.email == 'true'
       shell: bash
       env:
+        REPORT_EMAIL_ENABLED: "true"
         REPORT_EMAIL_TO: ${{ inputs.email-to }}
         REPORT_EMAIL_FROM: ${{ inputs.email-from }}
         REPORT_EMAIL_SMTP_HOST: ${{ inputs.smtp-host }}

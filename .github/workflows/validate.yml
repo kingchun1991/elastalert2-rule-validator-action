@@ -73,6 +73,10 @@ on:
       debug:
         type: string
         default: "false"
+      email:
+        description: "Send the report by e-mail: false (default) or true. Needs email-to, email-from and smtp-host."
+        type: string
+        default: "false"
       email-to:
         type: string
         default: ""
@@ -85,6 +89,9 @@ on:
       smtp-port:
         type: string
         default: "587"
+      smtp-starttls:
+        type: string
+        default: "true"
     secrets:
       custom-modules-token:
         description: Token that can read custom-modules-repository (GITHUB_TOKEN only reads the calling repository).
@@ -145,9 +152,11 @@ jobs:
           max-query-size: ${{ inputs.max-query-size }}
           artifact-name: ${{ inputs.artifact-name }}
           debug: ${{ inputs.debug }}
+          email: ${{ inputs.email }}
           email-to: ${{ inputs.email-to }}
           email-from: ${{ inputs.email-from }}
           smtp-host: ${{ inputs.smtp-host }}
           smtp-port: ${{ inputs.smtp-port }}
+          smtp-starttls: ${{ inputs.smtp-starttls }}
           smtp-username: ${{ secrets.smtp-username }}
           smtp-password: ${{ secrets.smtp-password }}

@@ -23,3 +23,5 @@ First public release.
   per type, with a notice for the rest).
 - A run that produces no report always fails, and earlier reports are deleted
   first. Unknown setting values stop the run with exit code 2.
+- The report e-mail is optional and off by default (`email: "true"` turns it
+  on); no SMTP relay is needed otherwise.

@@ -125,7 +125,8 @@ validate/login_failures/expect/normal_day.json    # {"alerts": 0}
 | `artifact-name` | `elastalert2-validation-report` | name of the report artifact; use a different one for each validation in a workflow run |
 | `self-tests` | `false` | also run the validator's own fixtures |
 | `debug` | `false` | print commands, exit codes and output snippets |
-| `email-to`, `email-from`, `smtp-host`, `smtp-port`, `smtp-starttls`, `smtp-username`, `smtp-password` | | optional report e-mail. `email-to` also needs `email-from` and `smtp-host`; a warning says when one is missing. GitHub-hosted runners block port 25 |
+| `email` | `false` | send the report by e-mail, see [Report e-mail](#report-e-mail-optional) |
+| `email-to`, `email-from`, `smtp-host`, `smtp-port` (`587`), `smtp-starttls` (`true`), `smtp-username`, `smtp-password` | | e-mail settings, used only when `email` is `true` |
 
 `rule-name-chars`, `missing-custom-alerter` and the limits are checked too: a
 value the validator does not know stops the run with exit code 2 and the reason,
@@ -148,6 +149,31 @@ The container has no network, so the validator cannot `pip install` what your
 modules import. If they need packages that are not in the ElastAlert2 image,
 build an image on top of it with those packages and pass it as
 `elastalert-image`.
+
+## Report e-mail (optional)
+
+The e-mail is off by default and nothing needs an SMTP relay: the job summary,
+the annotations and the report artifact carry the full result. To also e-mail
+it, switch it on and give the relay:
+
+```yaml
+      - uses: kingchun1991/elastalert2-rule-validator-action@v1
+        with:
+          email: "true"
+          email-to: rules-team@example.com
+          email-from: ElastAlert CI <ci@example.com>
+          smtp-host: smtp.example.com
+          smtp-username: ${{ secrets.SMTP_USERNAME }}   # if the relay needs a login
+          smtp-password: ${{ secrets.SMTP_PASSWORD }}
+```
+
+* With `email: "true"`, a missing `email-to`, `email-from` or `smtp-host` gives
+  a warning that names it. A setting given while `email` is `false` gives a
+  notice, so nothing is silently ignored.
+* The e-mail never changes the result: if sending fails, the step shows a
+  warning and the validation result stays as it was.
+* GitHub-hosted runners block port 25; use your relay's submission port (587)
+  or a self-hosted runner.
 
 ## Reports
 
