@@ -1,0 +1,10 @@
+name: alert_text_missing_selftest
+type: any
+index: "app-logs-*"
+filter:
+  - term:
+      level: "ERROR"
+alert_text: "Host {0} error: {1}"
+alert_text_args: ["hostname", "message"]
+alert:
+  - debug

@@ -1,0 +1,139 @@
+# Reusable workflow: a complete ElastAlert2 rule-validation job in one line.
+#
+#   jobs:
+#     validate:
+#       uses: kingchun1991/elastalert2-rule-validator-action/.github/workflows/validate.yml@v1
+#       with:
+#         elastalert-image: jertel/elastalert2:2.31.0
+#
+# It checks out the calling repository (and optionally a repository with
+# custom modules), then runs the action. Pin @v1 or an exact tag.
+name: ElastAlert2 rule validation
+
+on:
+  workflow_call:
+    inputs:
+      rules-dir:
+        type: string
+        default: rules
+      validate-dir:
+        type: string
+        default: validate
+      elastalert-image:
+        type: string
+        default: jertel/elastalert2:2.31.0
+      config-file:
+        type: string
+        default: ""
+      custom-modules-dir:
+        description: Directory in the calling repository with custom Python packages.
+        type: string
+        default: ""
+      custom-modules-repository:
+        description: Another repository (owner/name) with custom Python packages, checked out next to the rules.
+        type: string
+        default: ""
+      custom-modules-ref:
+        type: string
+        default: ""
+      custom-modules-path:
+        description: Folder inside custom-modules-repository that contains the packages.
+        type: string
+        default: "."
+      fail-on:
+        type: string
+        default: error
+      rule-name-chars:
+        type: string
+        default: warn
+      missing-custom-alerter:
+        type: string
+        default: error
+      min-run-every-seconds:
+        type: string
+        default: "60"
+      max-buffer-time-minutes:
+        type: string
+        default: "60"
+      max-query-size:
+        type: string
+        default: "10000"
+      runs-on:
+        type: string
+        default: ubuntu-latest
+      email-to:
+        type: string
+        default: ""
+      email-from:
+        type: string
+        default: ""
+      smtp-host:
+        type: string
+        default: ""
+      smtp-port:
+        type: string
+        default: "587"
+    secrets:
+      custom-modules-token:
+        description: Token that can read custom-modules-repository (GITHUB_TOKEN only reads the calling repository).
+        required: false
+      smtp-username:
+        required: false
+      smtp-password:
+        required: false
+    outputs:
+      status:
+        value: ${{ jobs.validate.outputs.status }}
+      errors:
+        value: ${{ jobs.validate.outputs.errors }}
+      warnings:
+        value: ${{ jobs.validate.outputs.warnings }}
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate ElastAlert2 rules
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 30
+    outputs:
+      status: ${{ steps.validate.outputs.status }}
+      errors: ${{ steps.validate.outputs.errors }}
+      warnings: ${{ steps.validate.outputs.warnings }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check out custom modules
+        if: inputs.custom-modules-repository != ''
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.custom-modules-repository }}
+          ref: ${{ inputs.custom-modules-ref }}
+          token: ${{ secrets.custom-modules-token || github.token }}
+          path: .elastalert2-custom-modules
+          persist-credentials: false
+
+      - name: Validate
+        id: validate
+        uses: kingchun1991/elastalert2-rule-validator-action@v1
+        with:
+          rules-dir: ${{ inputs.rules-dir }}
+          validate-dir: ${{ inputs.validate-dir }}
+          elastalert-image: ${{ inputs.elastalert-image }}
+          config-file: ${{ inputs.config-file }}
+          custom-modules-dir: ${{ inputs.custom-modules-repository != '' && format('.elastalert2-custom-modules/{0}', inputs.custom-modules-path) || inputs.custom-modules-dir }}
+          fail-on: ${{ inputs.fail-on }}
+          rule-name-chars: ${{ inputs.rule-name-chars }}
+          missing-custom-alerter: ${{ inputs.missing-custom-alerter }}
+          min-run-every-seconds: ${{ inputs.min-run-every-seconds }}
+          max-buffer-time-minutes: ${{ inputs.max-buffer-time-minutes }}
+          max-query-size: ${{ inputs.max-query-size }}
+          email-to: ${{ inputs.email-to }}
+          email-from: ${{ inputs.email-from }}
+          smtp-host: ${{ inputs.smtp-host }}
+          smtp-port: ${{ inputs.smtp-port }}
+          smtp-username: ${{ secrets.smtp-username }}
+          smtp-password: ${{ secrets.smtp-password }}

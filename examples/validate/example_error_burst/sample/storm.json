@@ -1,0 +1,85 @@
+{
+  "took": 3,
+  "timed_out": false,
+  "_shards": {
+    "total": 1,
+    "successful": 1,
+    "skipped": 0,
+    "failed": 0
+  },
+  "hits": {
+    "total": {
+      "value": 6,
+      "relation": "eq"
+    },
+    "max_score": null,
+    "hits": [
+      {
+        "_index": "app-logs-2026.01.01",
+        "_id": "doc1",
+        "_score": null,
+        "_source": {
+          "@timestamp": "2026-01-01T00:10:00Z",
+          "level": "ERROR",
+          "host": "web-3",
+          "message": "db timeout"
+        }
+      },
+      {
+        "_index": "app-logs-2026.01.01",
+        "_id": "doc2",
+        "_score": null,
+        "_source": {
+          "@timestamp": "2026-01-01T00:10:05Z",
+          "level": "ERROR",
+          "host": "web-3",
+          "message": "db timeout"
+        }
+      },
+      {
+        "_index": "app-logs-2026.01.01",
+        "_id": "doc3",
+        "_score": null,
+        "_source": {
+          "@timestamp": "2026-01-01T00:10:10Z",
+          "level": "ERROR",
+          "host": "web-3",
+          "message": "db timeout"
+        }
+      },
+      {
+        "_index": "app-logs-2026.01.01",
+        "_id": "doc4",
+        "_score": null,
+        "_source": {
+          "@timestamp": "2026-01-01T00:10:15Z",
+          "level": "ERROR",
+          "host": "web-3",
+          "message": "db timeout"
+        }
+      },
+      {
+        "_index": "app-logs-2026.01.01",
+        "_id": "doc5",
+        "_score": null,
+        "_source": {
+          "@timestamp": "2026-01-01T00:10:20Z",
+          "level": "ERROR",
+          "host": "web-3",
+          "message": "db timeout"
+        }
+      },
+      {
+        "_index": "app-logs-2026.01.01",
+        "_id": "doc6",
+        "_score": null,
+        "_source": {
+          "@timestamp": "2026-01-01T00:10:25Z",
+          "level": "ERROR",
+          "host": "web-3",
+          "message": "db timeout"
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,5 @@
+{
+  "_comment": "6 errors in 25 s = 2 matches; the 2nd is silenced by the 1-minute re-alert window",
+  "alerts": 1,
+  "matches": 2
+}

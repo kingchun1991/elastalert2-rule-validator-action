@@ -1,0 +1,14 @@
+name: rule_load_settings_selftest
+type: any
+index: "app-logs-*"
+timestamp_field: "@timestamp"
+run_every:
+  seconds: 10
+buffer_time:
+  hours: 6
+max_query_size: 50000
+filter:
+  - term:
+      level: "ERROR"
+alert:
+  - debug

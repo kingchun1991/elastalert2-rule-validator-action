@@ -1,0 +1,6 @@
+elastalert2-validation/
+.report/
+.deps/
+.ci-alert-only-*
+__pycache__/
+*.pyc

@@ -1,0 +1,13 @@
+# Volume rule without a filter: allowed because it only counts (use_count_query),
+# and a cluster wildcard with a named index (*:app-logs-*) is allowed.
+name: rule_count_query_ok_selftest
+type: frequency
+index: "app-logs-*,*:app-logs-*"
+timestamp_field: "@timestamp"
+use_count_query: true
+doc_type: "_doc"
+num_events: 100000
+timeframe:
+  minutes: 5
+alert:
+  - debug

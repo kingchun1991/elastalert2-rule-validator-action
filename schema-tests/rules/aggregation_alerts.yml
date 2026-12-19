@@ -1,0 +1,10 @@
+name: aggregation_alerts_selftest
+type: any
+index: "app-logs-*"
+aggregation:
+  minutes: 10
+filter:
+  - term:
+      level: "ERROR"
+alert:
+  - debug

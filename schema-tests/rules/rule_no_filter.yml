@@ -1,0 +1,6 @@
+name: rule_no_filter_selftest
+type: any
+index: "app-logs-*"
+timestamp_field: "@timestamp"
+alert:
+  - debug

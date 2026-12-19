@@ -1,0 +1,12 @@
+name: filter_leading_wildcard_selftest
+type: any
+index: "app-logs-*"
+timestamp_field: "@timestamp"
+alert:
+  - debug
+filter:
+  - wildcard:
+      message: "*timeout*"
+  - query:
+      query_string:
+        query: "host:*web AND level:ERROR"

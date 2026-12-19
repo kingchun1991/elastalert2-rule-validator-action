@@ -1,0 +1,11 @@
+name: valid_rule_selftest
+type: any
+index: "app-logs-*"
+timestamp_field: "@timestamp"
+
+filter:
+  - term:
+      level: "ERROR"
+
+alert:
+  - debug

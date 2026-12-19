@@ -1,0 +1,246 @@
+{
+  "cases": [
+    {
+      "id": "valid_rule",
+      "category": "positive",
+      "title": "Valid rule passes",
+      "rule": "rules/valid_rule.yml",
+      "expect_status": "PASS",
+      "description": "Well-formed rule with a built-in alerter and no test data"
+    },
+    {
+      "id": "filter_syntax_ok",
+      "category": "positive",
+      "title": "Literal/intended filter syntax passes",
+      "rule": "rules/filter_syntax_ok.yml",
+      "expect_status": "PASS",
+      "description": "term with ':', wildcard '*', range date math and valid query_string syntax are not flagged"
+    },
+    {
+      "id": "empty_alert",
+      "category": "alert",
+      "title": "Empty alert list",
+      "rule": "rules/empty_alert.yml",
+      "expect_status": "ERROR",
+      "expect_note_contains": [
+        "ALERT_EMPTY"
+      ],
+      "description": "alert: [] would silently send nothing"
+    },
+    {
+      "id": "missing_alert",
+      "category": "alert",
+      "title": "Missing alert key",
+      "rule": "rules/missing_alert.yml",
+      "expect_status": "ERROR",
+      "expect_note_contains": [
+        "SCHEMA_INVALID",
+        "ALERT_MISSING"
+      ],
+      "description": "ElastAlert's schema requires alert, so a missing key fails"
+    },
+    {
+      "id": "missing_custom_filter",
+      "category": "alert",
+      "title": "Custom alerter not found",
+      "rule": "rules/missing_custom_filter.yml",
+      "expect_status": "ERROR",
+      "expect_note_contains": [
+        "CUSTOM_ALERTER_MISSING"
+      ],
+      "description": "A dotted custom alerter that is not importable: ElastAlert would not load the rule (VALIDATE_MISSING_CUSTOM_ALERTER=error)"
+    },
+    {
+      "id": "special_chars",
+      "category": "special-characters",
+      "title": "Special characters in name and filter",
+      "rule": "rules/special_chars.yml",
+      "expect_status": "WARN",
+      "expect_note_contains": [
+        "RULE_NAME_SPECIAL_CHAR",
+        "FILTER_SPECIAL_CHAR"
+      ],
+      "description": "Special characters in the name (VALIDATE_RULE_NAME_CHARS=warn) and match_phrase punctuation"
+    },
+    {
+      "id": "special_chars_control",
+      "category": "special-characters",
+      "title": "Control characters in name",
+      "rule": "rules/special_chars_control.yml",
+      "expect_status": "ERROR",
+      "expect_note_contains": [
+        "RULE_NAME_CONTROL_CHAR"
+      ],
+      "description": "Multi-line rule name from a block scalar"
+    },
+    {
+      "id": "filter_query_string_syntax",
+      "category": "special-characters",
+      "title": "query_string syntax error",
+      "rule": "rules/filter_query_string_syntax.yml",
+      "expect_status": "ERROR",
+      "expect_note_contains": [
+        "FILTER_QUERY_SYNTAX"
+      ],
+      "description": "Unescaped '/' opens an unterminated regex"
+    },
+    {
+      "id": "filter_match_phrase_punctuation",
+      "category": "special-characters",
+      "title": "match_phrase punctuation",
+      "rule": "rules/filter_match_phrase_punctuation.yml",
+      "expect_status": "WARN",
+      "expect_note_contains": [
+        "FILTER_SPECIAL_CHAR"
+      ],
+      "description": "Punctuation dropped by the analyzer widens the match"
+    },
+    {
+      "id": "missing_field",
+      "category": "schema",
+      "title": "Missing required field",
+      "rule": "rules/missing_field.yml",
+      "expect_status": "ERROR",
+      "expect_note_contains": [
+        "SCHEMA_INVALID"
+      ],
+      "description": "index is required by the ElastAlert schema"
+    },
+    {
+      "id": "malformed_yaml",
+      "category": "schema",
+      "title": "Malformed YAML",
+      "rule": "rules/malformed_yaml.yml",
+      "expect_status": "ERROR",
+      "expect_note_contains": [
+        "YAML_PARSE"
+      ],
+      "description": "Unterminated quoted string"
+    },
+    {
+      "id": "filter_leading_wildcard",
+      "category": "load",
+      "title": "Leading wildcard (high load)",
+      "rule": "rules/filter_leading_wildcard.yml",
+      "expect_status": "ERROR",
+      "expect_note_contains": [
+        "FILTER_EXPENSIVE_QUERY"
+      ],
+      "description": "*timeout* and host:*web scan every term"
+    },
+    {
+      "id": "filter_costly_regexp",
+      "category": "load",
+      "title": "Anchored regexp",
+      "rule": "rules/filter_costly_regexp.yml",
+      "expect_status": "WARN",
+      "expect_note_contains": [
+        "FILTER_COSTLY_QUERY"
+      ],
+      "description": "Anchored regexp costs more than term but does not scan every term"
+    },
+    {
+      "id": "rule_no_filter",
+      "category": "load",
+      "title": "No filter (high load)",
+      "rule": "rules/rule_no_filter.yml",
+      "expect_status": "ERROR",
+      "expect_note_contains": [
+        "RULE_NO_FILTER"
+      ],
+      "description": "Fetches every document on every run"
+    },
+    {
+      "id": "rule_index_too_broad",
+      "category": "load",
+      "title": "Index * (high load)",
+      "rule": "rules/rule_index_too_broad.yml",
+      "expect_status": "ERROR",
+      "expect_note_contains": [
+        "RULE_INDEX_TOO_BROAD"
+      ],
+      "description": "Searches every index"
+    },
+    {
+      "id": "rule_load_settings",
+      "category": "load",
+      "title": "run_every / buffer_time / max_query_size",
+      "rule": "rules/rule_load_settings.yml",
+      "expect_status": "ERROR",
+      "expect_note_contains": [
+        "RULE_RUN_TOO_OFTEN",
+        "RULE_QUERY_WINDOW_TOO_LARGE",
+        "RULE_QUERY_SIZE_TOO_LARGE"
+      ],
+      "description": "10 s run_every, 6 h buffer_time, max_query_size 50000"
+    },
+    {
+      "id": "rule_count_query_ok",
+      "category": "positive",
+      "title": "Count-only volume rule passes",
+      "rule": "rules/rule_count_query_ok.yml",
+      "expect_status": "PASS",
+      "description": "No filter is fine with use_count_query; *:app-logs-* is allowed"
+    },
+    {
+      "id": "filter_typo",
+      "category": "sample",
+      "title": "Filter field typo with sample",
+      "rule": "rules/filter_typo.yml",
+      "expect_status": "ERROR",
+      "expect_note_contains": [
+        "EXPECT_MISMATCH"
+      ],
+      "description": "levle: the simulated filter excludes every sample document, 0 alerts != 1"
+    },
+    {
+      "id": "filter_negative_sample_ok",
+      "category": "positive",
+      "title": "Negative sample (documents to ignore)",
+      "rule": "rules/filter_negative_sample_ok.yml",
+      "expect_status": "PASS",
+      "description": "INFO/DEBUG documents are excluded by the filter, 0 alerts as expected"
+    },
+    {
+      "id": "alert_text_missing",
+      "category": "sample",
+      "title": "Alert text field missing",
+      "rule": "rules/alert_text_missing.yml",
+      "expect_status": "WARN",
+      "expect_note_contains": [
+        "ALERT_TEXT_MISSING_FIELD"
+      ],
+      "description": "hostname is not in the documents: <MISSING VALUE>"
+    },
+    {
+      "id": "aggregation_alerts",
+      "category": "sample",
+      "title": "Alerts asserted on aggregation rule",
+      "rule": "rules/aggregation_alerts.yml",
+      "expect_status": "ERROR",
+      "expect_note_contains": [
+        "EXPECT_INVALID"
+      ],
+      "description": "Aggregated alerts are never sent offline"
+    },
+    {
+      "id": "plaintext_secret",
+      "category": "security",
+      "title": "Plaintext secret",
+      "rule": "rules/plaintext_secret.yml",
+      "expect_status": "ERROR",
+      "expect_note_contains": [
+        "RULE_PLAINTEXT_SECRET"
+      ],
+      "description": "slack_webhook_url written in the rule"
+    },
+    {
+      "id": "secret_env_ok",
+      "category": "positive",
+      "title": "Secret from environment",
+      "rule": "rules/secret_env_ok.yml",
+      "expect_status": "PASS",
+      "description": "${SLACK_WEBHOOK_URL} is not a plaintext secret"
+    }
+  ]
+}

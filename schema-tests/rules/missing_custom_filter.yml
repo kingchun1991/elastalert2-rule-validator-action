@@ -1,0 +1,13 @@
+name: missing_custom_filter_selftest
+type: any
+index: "app-logs-*,*:app-logs-*"
+timestamp_field: "@timestamp"
+
+filter:
+  - match_phrase:
+      CONTENT: "ERR_MISSING_CUSTOM"
+
+alert:
+  - custom_filters.sample_alerter.SampleAlerter:
+      log_format: template
+      line_template: "[{severity}] TS={detected_ts} | RULE={rule_name}"

@@ -1,0 +1,5 @@
+name: "malformed_yaml_selftest
+type: any
+index: "app-logs-*"
+alert:
+  - debug

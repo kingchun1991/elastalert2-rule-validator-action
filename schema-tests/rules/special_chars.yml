@@ -1,0 +1,23 @@
+name: 'special | name: v1.2 [beta] & "quoted" 100% #1'
+type: any
+index: "app-logs-*,*:app-logs-*"
+timestamp_field: "@timestamp"
+
+filter:
+  - match_phrase:
+      CONTENT: 'ERR_SPECIAL_001 pipe|quote & "unicode: 測試" \ slash'
+
+run_every:
+  minutes: 1
+
+buffer_time:
+  minutes: 1
+
+query_delay:
+  minutes: 1
+
+realert:
+  minutes: 0
+
+alert:
+  - debug

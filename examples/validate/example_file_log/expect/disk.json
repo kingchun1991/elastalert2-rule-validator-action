@@ -1,0 +1,6 @@
+{
+  "alerts": 1,
+  "log": [
+    "[CRITICAL] TS=<DETECTED_TS> | RULE=example_file_log | host=web-1 | message=<*>"
+  ]
+}

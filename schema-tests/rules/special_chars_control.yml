@@ -1,0 +1,13 @@
+name: |-
+  bad
+  control name
+type: any
+index: "app-logs-*,*:app-logs-*"
+timestamp_field: "@timestamp"
+
+filter:
+  - match_phrase:
+      CONTENT: "ERR_CONTROL_NAME"
+
+alert:
+  - debug

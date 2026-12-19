@@ -1,0 +1,4 @@
+[
+  {"@timestamp": "2026-01-01T00:05:00Z", "level": "ERROR", "host": "web-1", "message": "db timeout"},
+  {"@timestamp": "2026-01-01T00:05:30Z", "level": "ERROR", "host": "web-1", "message": "db timeout"}
+]

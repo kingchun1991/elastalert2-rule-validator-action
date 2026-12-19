@@ -1,0 +1,21 @@
+# Example rule using a custom file-log alerter (examples/custom-modules).
+# It also lists `email`: CI runs --alert on a copy of this rule that keeps only
+# the file-log alerter, so no e-mail is ever sent from CI.
+# The alert list uses the indentless YAML style from the ElastAlert docs.
+name: example_file_log
+type: any
+index: "app-logs-*"
+timestamp_field: "@timestamp"
+
+filter:
+  - term:
+      level: "CRITICAL"
+
+alert:
+- custom_filters.file_log_alerter.FileLogAlerter:
+    file_log_severity: CRITICAL
+- email
+
+email:
+  - "ops@example.com"
+smtp_host: "localhost"

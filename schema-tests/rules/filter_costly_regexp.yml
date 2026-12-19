@@ -1,0 +1,9 @@
+name: filter_costly_regexp_selftest
+type: any
+index: "app-logs-*"
+timestamp_field: "@timestamp"
+alert:
+  - debug
+filter:
+  - regexp:
+      error.code: "err[0-9]+"

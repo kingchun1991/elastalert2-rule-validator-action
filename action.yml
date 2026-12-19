@@ -1,0 +1,189 @@
+name: ElastAlert2 Rule Validator
+description: >-
+  Validate ElastAlert2 rules offline in the ElastAlert2 image - schema, alerter
+  load, filter syntax, Elasticsearch/OpenSearch load, secrets, sample-log tests -
+  with an ERROR / WARN / PASS report. No Elasticsearch connection, no alert sent.
+author: kingchun1991
+branding:
+  icon: check-square
+  color: orange
+
+inputs:
+  rules-dir:
+    description: Directory with the rule files (*.yml / *.yaml).
+    default: rules
+  validate-dir:
+    description: "Test data: <validate-dir>/<rule>/sample/*.json and <validate-dir>/<rule>/expect/*.json."
+    default: validate
+  elastalert-image:
+    description: ElastAlert2 image the checks run in. Use the version (or mirror) you run in production.
+    default: jertel/elastalert2:2.31.0
+  config-file:
+    description: ElastAlert config.yaml relative to the repository. Default - config.yaml if present, else a minimal offline config.
+    default: ""
+  custom-modules-dir:
+    description: Directory with custom Python packages your rules use (alerters, rule types, enhancements), e.g. one containing custom_filters/.
+    default: ""
+  fail-on:
+    description: "Fail the step on: error (default), warn (also WARN), never (report only)."
+    default: error
+  rule-name-chars:
+    description: "Special characters in rule names: error, warn (default) or off."
+    default: warn
+  missing-custom-alerter:
+    description: "Custom alerter that cannot be imported: error (default) or warn."
+    default: error
+  min-run-every-seconds:
+    description: Smallest allowed run_every (high-load check).
+    default: "60"
+  max-buffer-time-minutes:
+    description: Largest allowed buffer_time for rules that fetch documents (high-load check).
+    default: "60"
+  max-query-size:
+    description: Largest allowed max_query_size (high-load check).
+    default: "10000"
+  report-dir:
+    description: Where the reports are written (HTML, CSV, Markdown, JSON, JUnit).
+    default: elastalert2-validation
+  job-summary:
+    description: Add the summary to the GitHub job summary.
+    default: "true"
+  upload-report:
+    description: Upload the report directory as a workflow artifact.
+    default: "true"
+  artifact-name:
+    description: Name of the uploaded artifact.
+    default: elastalert2-validation-report
+  self-tests:
+    description: Also run the validator's own self-test fixtures (useful when pinning a new image).
+    default: "false"
+  debug:
+    description: Print commands, exit codes and output snippets.
+    default: "false"
+  email-to:
+    description: Optional. Comma-separated recipients of the report e-mail.
+    default: ""
+  email-from:
+    description: Sender of the report e-mail.
+    default: ""
+  smtp-host:
+    description: SMTP relay host. GitHub-hosted runners block port 25.
+    default: ""
+  smtp-port:
+    description: SMTP port.
+    default: "587"
+  smtp-starttls:
+    description: Use STARTTLS.
+    default: "true"
+  smtp-username:
+    description: SMTP user (pass a secret).
+    default: ""
+  smtp-password:
+    description: SMTP password (pass a secret).
+    default: ""
+
+outputs:
+  status:
+    description: PASSED (no ERROR), ERROR, or NO_REPORT.
+    value: ${{ steps.result.outputs.status }}
+  errors:
+    description: Number of ERROR rows.
+    value: ${{ steps.result.outputs.errors }}
+  warnings:
+    description: Number of WARN rows.
+    value: ${{ steps.result.outputs.warnings }}
+  passed:
+    description: Number of PASS rows.
+    value: ${{ steps.result.outputs.passed }}
+  report-dir:
+    description: Directory with the reports.
+    value: ${{ inputs.report-dir }}
+
+runs:
+  using: composite
+  steps:
+    - name: Validate rules (ElastAlert2 image, network off)
+      id: run
+      shell: bash
+      env:
+        ELASTALERT2_IMAGE: ${{ inputs.elastalert-image }}
+        CUSTOM_MODULES_DIR: ${{ inputs.custom-modules-dir }}
+        ELASTALERT_CONFIG: ${{ inputs.config-file }}
+        VALIDATE_DEBUG: ${{ inputs.debug }}
+        VALIDATE_RULE_NAME_CHARS: ${{ inputs.rule-name-chars }}
+        VALIDATE_MISSING_CUSTOM_ALERTER: ${{ inputs.missing-custom-alerter }}
+        VALIDATE_MIN_RUN_EVERY_SECONDS: ${{ inputs.min-run-every-seconds }}
+        VALIDATE_MAX_BUFFER_TIME_MINUTES: ${{ inputs.max-buffer-time-minutes }}
+        VALIDATE_MAX_QUERY_SIZE: ${{ inputs.max-query-size }}
+        RULES_DIR: ${{ inputs.rules-dir }}
+        VALIDATE_DIR: ${{ inputs.validate-dir }}
+        REPORT_DIR: ${{ inputs.report-dir }}
+        SELF_TESTS: ${{ inputs.self-tests }}
+      run: |
+        set +e
+        mkdir -p "$REPORT_DIR"
+        docker pull -q "$ELASTALERT2_IMAGE" > /dev/null
+        self_tests="/no-self-tests"
+        if [ "$SELF_TESTS" = "true" ]; then self_tests="/validator/schema-tests"; fi
+        debug_arg=""
+        if [ "$VALIDATE_DEBUG" = "true" ]; then debug_arg="--debug"; fi
+        "$GITHUB_ACTION_PATH/run.sh" \
+          --rules-dir "$RULES_DIR" \
+          --validate-dir "$VALIDATE_DIR" \
+          --schema-tests-dir "$self_tests" \
+          --report-dir "$REPORT_DIR" \
+          $debug_arg
+        echo "exit-code=$?" >> "$GITHUB_OUTPUT"
+
+    - name: Read the result
+      id: result
+      shell: bash
+      env:
+        REPORT_DIR: ${{ inputs.report-dir }}
+        VALIDATOR_EXIT: ${{ steps.run.outputs.exit-code }}
+        FAIL_ON: ${{ inputs.fail-on }}
+        JOB_SUMMARY: ${{ inputs.job-summary }}
+      run: python3 "$GITHUB_ACTION_PATH/scripts/action_result.py"
+
+    - name: Upload the report
+      if: inputs.upload-report == 'true'
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ inputs.report-dir }}
+        if-no-files-found: ignore
+
+    - name: E-mail the report
+      if: inputs.email-to != ''
+      shell: bash
+      env:
+        REPORT_EMAIL_TO: ${{ inputs.email-to }}
+        REPORT_EMAIL_FROM: ${{ inputs.email-from }}
+        REPORT_EMAIL_SMTP_HOST: ${{ inputs.smtp-host }}
+        REPORT_EMAIL_SMTP_PORT: ${{ inputs.smtp-port }}
+        REPORT_EMAIL_SMTP_STARTTLS: ${{ inputs.smtp-starttls }}
+        REPORT_EMAIL_SMTP_USERNAME: ${{ inputs.smtp-username }}
+        REPORT_EMAIL_SMTP_PASSWORD: ${{ inputs.smtp-password }}
+        JOB_STATUS: ${{ steps.result.outputs.verdict == 'fail' && 'failure' || 'success' }}
+        REPORT_DIR: ${{ inputs.report-dir }}
+      run: |
+        python3 "$GITHUB_ACTION_PATH/validator/send_report_email.py" \
+          --report-md "$REPORT_DIR/validation-report.md" \
+          --report-json "$REPORT_DIR/validation-report.json" \
+          --summary-md "$REPORT_DIR/validation-summary.md" \
+          --summary-html "$REPORT_DIR/validation-summary.html" \
+          --report-html "$REPORT_DIR/validation-report.html" \
+          --report-csv "$REPORT_DIR/validation-report.csv" \
+          || echo "::warning title=Report e-mail::sending the report e-mail failed; the validation result is unchanged"
+
+    - name: Verdict
+      if: steps.result.outputs.verdict == 'fail'
+      shell: bash
+      env:
+        STATUS: ${{ steps.result.outputs.status }}
+        ERRORS: ${{ steps.result.outputs.errors }}
+        WARNINGS: ${{ steps.result.outputs.warnings }}
+        FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        echo "::error title=ElastAlert2 rule validation::${STATUS} - ${ERRORS:-?} ERROR, ${WARNINGS:-?} WARN (fail-on: ${FAIL_ON}). See the job summary and the report artifact."
+        exit 1

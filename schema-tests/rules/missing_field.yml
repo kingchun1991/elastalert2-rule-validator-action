@@ -1,0 +1,10 @@
+name: missing_required_field_selftest
+type: any
+timestamp_field: "@timestamp"
+
+filter:
+  - match_phrase:
+      CONTENT: "ERR_MISSING_FIELD"
+
+alert:
+  - debug

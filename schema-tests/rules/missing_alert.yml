@@ -1,0 +1,8 @@
+name: missing_alert_selftest
+type: any
+index: "app-logs-*"
+timestamp_field: "@timestamp"
+
+filter:
+  - term:
+      level: "ERROR"

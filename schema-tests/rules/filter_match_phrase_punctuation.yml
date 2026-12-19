@@ -1,0 +1,13 @@
+name: filter_match_phrase_punctuation_selftest
+type: any
+index: "app-logs-*"
+timestamp_field: "@timestamp"
+
+# Valid, but the analyzer drops '|' and ':' so this also matches
+# "ERR_DB_001 connection refused db" - reported as WARN.
+filter:
+  - match_phrase:
+      CONTENT: "ERR_DB_001 connection|refused: db"
+
+alert:
+  - debug

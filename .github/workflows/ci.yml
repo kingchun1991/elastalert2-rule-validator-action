@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    name: Unit tests (runner + ElastAlert2 image)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: On the runner
+        run: python3 -m unittest discover -s tests -v
+      - name: Inside the ElastAlert2 image
+        run: |
+          docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -v "$PWD:/work:ro" -w /work --entrypoint python3 jertel/elastalert2:2.31.0 \
+            -m unittest discover -s tests -v
+
+  action-examples:
+    name: Action on the examples (must pass)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Run the action from this commit
+        id: validate
+        uses: ./
+        with:
+          rules-dir: examples/rules
+          validate-dir: examples/validate
+          custom-modules-dir: examples/custom-modules
+          self-tests: "true"
+          fail-on: warn
+          artifact-name: examples-report
+      - name: Check outputs
+        env:
+          STATUS: ${{ steps.validate.outputs.status }}
+          PASSED: ${{ steps.validate.outputs.passed }}
+        run: |
+          echo "status=$STATUS passed=$PASSED"
+          test "$STATUS" = "PASSED" && test "$PASSED" -ge 2
+
+  action-detects-errors:
+    name: Action on broken rules (must report ERROR)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Run the action on the self-test fixtures
+        id: validate
+        uses: ./
+        with:
+          rules-dir: schema-tests/rules
+          validate-dir: schema-tests/validate
+          fail-on: never
+          upload-report: "false"
+          job-summary: "false"
+      - name: Check that errors were found
+        env:
+          STATUS: ${{ steps.validate.outputs.status }}
+          ERRORS: ${{ steps.validate.outputs.errors }}
+        run: |
+          echo "status=$STATUS errors=$ERRORS"
+          test "$STATUS" = "ERROR" && test "$ERRORS" -ge 10
+
+  reusable-workflow:
+    name: Reusable workflow on the examples
+    uses: ./.github/workflows/validate.yml
+    with:
+      rules-dir: examples/rules
+      validate-dir: examples/validate
+      custom-modules-dir: examples/custom-modules
+      fail-on: warn

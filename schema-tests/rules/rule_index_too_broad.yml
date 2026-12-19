@@ -1,0 +1,9 @@
+name: rule_index_too_broad_selftest
+type: any
+index: "*"
+timestamp_field: "@timestamp"
+filter:
+  - term:
+      level: "ERROR"
+alert:
+  - debug

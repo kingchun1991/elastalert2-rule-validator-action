@@ -1,0 +1,1 @@
+[{"@timestamp": "2026-01-01T00:00:00Z", "level": "INFO", "host": "web-1", "message": "all good"}, {"@timestamp": "2026-01-01T00:00:05Z", "level": "DEBUG", "host": "web-1", "message": "tick"}]

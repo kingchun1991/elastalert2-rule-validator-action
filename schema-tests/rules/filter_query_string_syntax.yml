@@ -1,0 +1,14 @@
+name: filter_query_string_syntax_selftest
+type: any
+index: "app-logs-*"
+timestamp_field: "@timestamp"
+
+# Unescaped '/' in query_string opens a regex that never closes:
+# Elasticsearch rejects this query, so the rule would error on every run.
+filter:
+  - query:
+      query_string:
+        query: "path:/var/log/app.log AND level:ERROR"
+
+alert:
+  - debug

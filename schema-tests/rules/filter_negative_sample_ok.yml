@@ -1,0 +1,9 @@
+# Positive control: a sample of documents the rule must ignore now works.
+name: filter_negative_sample_ok_selftest
+type: any
+index: "app-logs-*"
+filter:
+  - term:
+      level: "ERROR"
+alert:
+  - debug

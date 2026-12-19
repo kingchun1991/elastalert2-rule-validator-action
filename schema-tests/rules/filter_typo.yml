@@ -1,0 +1,10 @@
+# Verified gap: field name typo (levle). The sample has the documents this rule
+# should catch; the simulated filter excludes them, so 0 alerts != 1 expected.
+name: filter_typo_selftest
+type: any
+index: "app-logs-*"
+filter:
+  - term:
+      levle: "ERROR"
+alert:
+  - debug

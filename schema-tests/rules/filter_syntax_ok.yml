@@ -1,0 +1,20 @@
+name: filter_syntax_ok_selftest
+type: any
+index: "app-logs-*"
+timestamp_field: "@timestamp"
+
+# Special characters that are literal or intended syntax: must PASS.
+filter:
+  - term:
+      upstream.address: "10.0.0.1:8080"
+  - wildcard:
+      host.name: "web-*"
+  - range:
+      "@timestamp":
+        gte: "now-1h/h"
+  - query:
+      query_string:
+        query: 'level:ERROR AND (host:web-1 OR host:web-2) AND path:\/var\/log\/app.log AND msg:"disk full: /data"'
+
+alert:
+  - debug

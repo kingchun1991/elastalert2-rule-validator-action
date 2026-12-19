@@ -1,0 +1,19 @@
+# Example rule: alert when 3 ERROR events happen within 1 minute.
+# Test data: validate/example_error_burst/sample/*.json (mock documents) and
+# validate/example_error_burst/expect/*.json (expected output, same stem).
+name: example_error_burst
+type: frequency
+index: "app-logs-*"
+timestamp_field: "@timestamp"
+num_events: 3
+timeframe:
+  minutes: 1
+
+# Note: the offline test does not apply this filter to the sample documents;
+# it tests the frequency logic (3 events / 1 minute) and the alert output.
+filter:
+  - term:
+      level: "ERROR"
+
+alert:
+  - debug
