@@ -16,11 +16,17 @@ def write(name: str, value) -> None:
 
 
 if not json_path.is_file():
+    # Nothing was checked (image not available, rules directory missing,
+    # invalid setting, ...). fail-on decides about findings, so even
+    # fail-on: never fails here.
     write("status", "NO_REPORT")
     for name in ("errors", "warnings", "passed"):
         write(name, "")
-    write("verdict", "fail" if fail_on != "never" else "pass")
-    print(f"::error title=ElastAlert2 rule validation::no report was produced (exit {exit_code}); see the step log")
+    write("verdict", "fail")
+    print(
+        f"::error title=ElastAlert2 rule validation::no report was produced (validator exit {exit_code}), "
+        "so no rule was checked; see the step log"
+    )
     sys.exit(0)
 
 summary = json.loads(json_path.read_text(encoding="utf-8")).get("summary", {})
@@ -39,6 +45,6 @@ if os.environ.get("JOB_SUMMARY", "true").lower() == "true" and os.environ.get("G
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as handle:
             handle.write(summary_md.read_text(encoding="utf-8") + "\n")
 
-failed = {"error": exit_code != 0, "warn": exit_code != 0 or warnings > 0, "never": False}.get(fail_on, exit_code != 0)
+failed = {"error": exit_code != 0, "warn": exit_code != 0 or warnings > 0, "never": False}.get(fail_on, True)
 write("verdict", "fail" if failed else "pass")
 print(f"ElastAlert2 rule validation: {status} - {errors} ERROR, {warnings} WARN, {passed} PASS (fail-on: {fail_on})")

@@ -1,0 +1,16 @@
+# metric_aggregation asks the cluster for an average. elastalert-test-rule
+# cannot compute aggregations from sample documents, so a sample test would
+# always report 0 alerts: the samples are not run (WARN SAMPLE_NOT_SUPPORTED).
+name: metric_aggregation_sample_selftest
+type: metric_aggregation
+index: "metrics-*"
+metric_agg_key: "system.cpu.total.pct"
+metric_agg_type: "avg"
+max_threshold: 0.9
+buffer_time:
+  minutes: 5
+filter:
+  - term:
+      host.name: "web-1"
+alert:
+  - debug

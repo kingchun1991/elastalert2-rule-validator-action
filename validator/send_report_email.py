@@ -44,6 +44,14 @@ def log(message: str) -> None:
     print(message, flush=True)
 
 
+def warn(message: str) -> None:
+    """A warning the CI shows: an annotation on GitHub, a [warn] line elsewhere."""
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::warning title=Report e-mail::{message}", flush=True)
+    else:
+        log(f"[warn] {message}")
+
+
 def debug(message: str) -> None:
     if DEBUG:
         print(f"  [debug] {message}", flush=True)
@@ -142,7 +150,7 @@ def build_subject(summary: dict) -> str:
     self_total = stats.get("schema_tests_total", 0)
     self_failed = stats.get("schema_tests_fail", 0)
     blocked = bool(failed or self_failed)
-    status = "ERROR - deploy blocked" if blocked else "PASSED - deploy allowed"
+    status = "ERROR - gate blocked" if blocked else "PASSED - gate open"
     subject = f"[ElastAlert2 Rule Validation] {context} - {status}"
     if total is not None:
         subject += f" ({failed} ERROR, {warned} WARN, {passed} PASS"
@@ -383,7 +391,7 @@ def markdown_to_html(markdown_text: str) -> str:
             i += 1
             continue
         flush_list()
-        if stripped.startswith("**Deploy gate:"):
+        if stripped.startswith(("**Gate:", "**Deploy gate:")):
             blocked = "BLOCKED" in stripped.split("**")[1]
             colors = _STATUS_STYLES["ERROR" if blocked else "PASS"]
             banner_style = (
@@ -620,13 +628,19 @@ def main() -> int:
 
     recipients = parse_recipients(args.to)
     if not recipients:
-        log("[skip] no report email recipients configured (REPORT_EMAIL_TO is empty)")
+        if env_bool("REPORT_EMAIL_ENABLED", False) and os.environ.get("REPORT_EMAIL_ENABLED"):
+            warn("report e-mail is enabled but REPORT_EMAIL_TO is empty; no e-mail sent")
+        else:
+            log("[skip] no report email recipients configured (REPORT_EMAIL_TO is empty)")
         return 0
-    if not args.from_addr.strip():
-        log("[skip] no report email sender configured (REPORT_EMAIL_FROM is empty)")
-        return 0
-    if not args.smtp_host.strip():
-        log("[skip] no SMTP host configured (REPORT_EMAIL_SMTP_HOST is empty)")
+    missing = [
+        name
+        for name, value in (("REPORT_EMAIL_FROM", args.from_addr), ("REPORT_EMAIL_SMTP_HOST", args.smtp_host))
+        if not value.strip()
+    ]
+    if missing:
+        # Recipients are set, so an e-mail is expected: say why none is sent.
+        warn(f"report e-mail not sent: {' and '.join(missing)} empty (recipients are set)")
         return 0
 
     from_name, from_address = parseaddr(args.from_addr)

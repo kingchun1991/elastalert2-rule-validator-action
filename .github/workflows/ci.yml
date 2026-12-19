@@ -75,6 +75,72 @@ jobs:
           echo "status=$STATUS errors=$ERRORS"
           test "$STATUS" = "ERROR" && test "$ERRORS" -ge 10
 
+  action-no-report-fails:
+    name: No report always fails, never reuses an old one
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: First run (passes and leaves a report)
+        uses: ./
+        with:
+          rules-dir: examples/rules
+          validate-dir: examples/validate
+          custom-modules-dir: examples/custom-modules
+          upload-report: "false"
+          job-summary: "false"
+      - name: Second run with a misspelt rules directory and fail-on never
+        id: second
+        continue-on-error: true
+        uses: ./
+        with:
+          rules-dir: examples/rulez
+          fail-on: never
+          upload-report: "false"
+          job-summary: "false"
+      - name: Unknown fail-on value
+        id: typo
+        continue-on-error: true
+        uses: ./
+        with:
+          rules-dir: examples/rules
+          fail-on: warning
+          upload-report: "false"
+          job-summary: "false"
+      - name: Check
+        env:
+          SECOND_OUTCOME: ${{ steps.second.outcome }}
+          SECOND_STATUS: ${{ steps.second.outputs.status }}
+          TYPO_OUTCOME: ${{ steps.typo.outcome }}
+        run: |
+          echo "second: $SECOND_OUTCOME $SECOND_STATUS; typo: $TYPO_OUTCOME"
+          test "$SECOND_OUTCOME" = "failure" && test "$SECOND_STATUS" = "NO_REPORT"
+          test "$TYPO_OUTCOME" = "failure"
+          test ! -e elastalert2-validation/validation-report.json
+
+  release-pins:
+    name: Reusable workflow pins this release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: validate.yml uses the action version of CHANGELOG.md (and of the tag)
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          pinned=$(sed -n 's|.*uses: kingchun1991/elastalert2-rule-validator-action@\(v[0-9.]*\)$|\1|p' .github/workflows/validate.yml)
+          latest=$(sed -n 's|^## \(v[0-9][0-9.]*\).*|\1|p' CHANGELOG.md | head -1)
+          echo "validate.yml pins $pinned; CHANGELOG.md latest $latest; ref $REF_TYPE $REF_NAME"
+          test -n "$pinned" && test "$pinned" = "$latest"
+          if [ "$REF_TYPE" = "tag" ] && echo "$REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            test "$pinned" = "$REF_NAME"
+          fi
+
+  # The reusable workflow runs the action release it pins (see release-pins):
+  # on a release tag that is this commit; on other commits the last release.
   reusable-workflow:
     name: Reusable workflow on the examples
     uses: ./.github/workflows/validate.yml
@@ -83,3 +149,4 @@ jobs:
       validate-dir: examples/validate
       custom-modules-dir: examples/custom-modules
       fail-on: warn
+      artifact-name: reusable-workflow-report

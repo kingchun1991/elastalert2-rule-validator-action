@@ -241,6 +241,38 @@
       "rule": "rules/secret_env_ok.yml",
       "expect_status": "PASS",
       "description": "${SLACK_WEBHOOK_URL} is not a plaintext secret"
+    },
+    {
+      "id": "new_term_offline",
+      "category": "positive",
+      "title": "new_term rule runs offline",
+      "rule": "rules/new_term_offline.yml",
+      "expect_status": "PASS",
+      "description": "No term history is loaded from the cluster (es_host is blocked); a value is new the first time it appears in the sample"
+    },
+    {
+      "id": "metric_aggregation_sample",
+      "category": "sample",
+      "title": "Aggregation rule sample is not run",
+      "rule": "rules/metric_aggregation_sample.yml",
+      "expect_status": "WARN",
+      "expect_note_contains": [
+        "SAMPLE_NOT_SUPPORTED"
+      ],
+      "description": "elastalert-test-rule cannot compute aggregations from samples, so no false PASS"
+    },
+    {
+      "id": "plaintext_secret_values",
+      "category": "security",
+      "title": "Secrets inside URLs and headers",
+      "rule": "rules/plaintext_secret_values.yml",
+      "expect_status": "ERROR",
+      "expect_note_contains": [
+        "RULE_PLAINTEXT_SECRET",
+        "access_token",
+        "Authorization"
+      ],
+      "description": "Token in a URL parameter and an Authorization header value"
     }
   ]
 }

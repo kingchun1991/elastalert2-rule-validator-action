@@ -290,7 +290,7 @@ class CrossRuleTests(unittest.TestCase):
         summary = {"total": 3, "error": 1, "warn": 1, "pass": 1, "deploy_allowed": False}
         md = v.render_markdown(rows, summary)
         self.assertEqual([r["status"] for r in rows], ["ERROR", "WARN", "PASS"])
-        self.assertIn("Deploy gate: BLOCKED", md)
+        self.assertIn("Gate: BLOCKED", md)
         self.assertLess(md.index("| f |"), md.index("## Error Types"))
         error_rows = [l for l in md.split("## Error Types")[1].splitlines() if l.startswith("| ") and not l.startswith("| Error Code") and not l.startswith("| ---")]
         self.assertTrue(error_rows[0].startswith("| EXPECT_MISMATCH | ERROR | 1 |"), error_rows[0])
@@ -453,6 +453,117 @@ class VerifiedGapTests(unittest.TestCase):
         v.add_duplicate_logic_issues(rows, {f"rules/{n}.yml": v.logic_fingerprint(d) for n, d in zip("abc", (a, b, c))})
         self.assertEqual([r["status"] for r in rows], ["WARN", "WARN", "PASS"])
         self.assertIn("b.yml", rows[0]["notes_detail"])
+
+
+class ReviewFixTests(unittest.TestCase):
+    """Gaps found in the pre-release review (each was reproduced first)."""
+
+    def run_main(self, env: dict, *args: str):
+        import subprocess
+
+        full_env = {k: val for k, val in os.environ.items() if not k.startswith("VALIDATE_")}
+        full_env.update(env)
+        return subprocess.run(
+            [sys.executable, str(ROOT / "validator" / "validate_rules.py"), *args],
+            env=full_env, capture_output=True, text=True, timeout=60, check=False,
+        )
+
+    def test_secrets_inside_values(self):
+        rule = {
+            "http_post2_url": "https://hooks.example/x?access_token=abcd1234",
+            "http_post2_headers": {"Authorization": "Bearer abcdefghijkl"},
+            "datadog_app_key": "abcdef0123",
+            "telegram_proxy": "http://user:pa55word@proxy:8080",
+            "telegram_proxy_pass": "pa55word",
+            "chat_urls": ["https://chat.example/a", "https://chat.example/b?key=AIzaFake&token=t0ken"],
+        }
+        findings = v.secret_findings(rule)
+        self.assertEqual(len(findings), 6, findings)
+        self.assertTrue(all(secret not in f for f in findings for secret in ("abcd1234", "pa55word", "AIzaFake", "t0ken")))
+        self.assertEqual(
+            v.secret_findings({
+                "http_post2_url": "https://hooks.example/x?access_token=${TOKEN}",
+                "telegram_proxy": "http://user:${PROXY_PASS}@proxy:8080",
+                "kibana_discover_app_url": "https://kibana.example/app/discover#/?_g=(time:x)&_a=y",
+                "http_post2_headers": {"Content-Type": "application/json"},
+                "alert_text": "Login failed for {0}",
+            }),
+            [],
+        )
+
+    def test_invalid_setting_stops_before_checking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = self.run_main({"VALIDATE_RULE_NAME_CHARS": "warning"}, "--rules-dir", tmp, "--report-dir", tmp)
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("VALIDATE_RULE_NAME_CHARS='warning' is not one of: error, warn, off", proc.stderr)
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = self.run_main({"VALIDATE_MAX_QUERY_SIZE": "10k"}, "--rules-dir", tmp, "--report-dir", tmp)
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("VALIDATE_MAX_QUERY_SIZE='10k' is not a whole number", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+    def test_report_from_an_earlier_run_is_removed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stale = Path(tmp) / "validation-report.json"
+            stale.write_text('{"summary": {"deploy_allowed": true}}', encoding="utf-8")
+            proc = self.run_main({}, "--rules-dir", str(Path(tmp) / "missing"), "--report-dir", tmp)
+            self.assertEqual(proc.returncode, 2)
+            self.assertFalse(stale.exists())
+
+    def test_offline_guard_blocks_network(self):
+        import subprocess
+
+        code = v.OFFLINE_GUARD + textwrap.dedent(
+            """
+            import socket
+            for target in (("127.0.0.1", 9), ("10.0.0.1", 9200)):
+                try:
+                    socket.create_connection(target, timeout=1)
+                except OSError as exc:
+                    print("blocked", exc)
+            try:
+                socket.getaddrinfo("es.example.com", 9200)
+            except OSError as exc:
+                print("blocked", exc)
+            a, b = socket.socketpair()
+            print("unix sockets", a.family == getattr(socket, "AF_UNIX", None))
+            """
+        )
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30, check=False)
+        self.assertEqual(proc.stdout.count("blocked network access is disabled during offline rule validation"), 3, proc.stdout + proc.stderr)
+        self.assertEqual(v.extract_error_detail(
+            "ERROR:elastalert:Traceback (most recent call last):\n"
+            "urllib.error.URLError: <urlopen error network access is disabled during offline rule validation>"
+        )[:40], "the rule, its config or a custom module ")
+
+    def test_aggregation_query_rules(self):
+        self.assertTrue(v.uses_aggregation_query({"type": "metric_aggregation"}, None))
+        self.assertTrue(v.uses_aggregation_query({"type": "elastalert.ruletypes.PercentageMatchRule"}, None))
+        self.assertTrue(v.uses_aggregation_query({"type": "my.rules.Custom"}, {"aggregation_query": True}))
+        self.assertFalse(v.uses_aggregation_query({"type": "frequency"}, {"aggregation_query": False}))
+        self.assertTrue(v.is_new_term_rule({"type": "new_term"}, None))
+        self.assertIn("SAMPLE_NOT_SUPPORTED", v.ERROR_BY_CODE)
+        self.assertEqual(v.ERROR_BY_CODE["SAMPLE_NOT_SUPPORTED"]["status"], "WARN")
+
+    def test_github_annotations_are_capped_with_a_notice(self):
+        import contextlib
+        import io
+
+        rows = [{"status": "ERROR", "rule_name": f"r{i}", "path": f"rules/r{i}.yml", "notes": "[X] x"} for i in range(12)]
+        rows.append({"status": "WARN", "rule_name": "w", "path": "rules/w.yml", "notes": "[Y] y"})
+        out = io.StringIO()
+        with mock_env({"GITHUB_ACTIONS": "true"}), contextlib.redirect_stdout(out):
+            v.emit_github_annotations(rows, Path("rules"), Path("."))
+        lines = out.getvalue().splitlines()
+        self.assertEqual(sum(line.startswith("::error ") for line in lines), 10)
+        self.assertEqual(sum(line.startswith("::warning ") for line in lines), 1)
+        self.assertIn("2 more ERROR and 0 more WARN", lines[-1])
+
+
+def mock_env(values: dict):
+    from unittest import mock
+
+    return mock.patch.dict(os.environ, values)
 
 
 @unittest.skipUnless(HAVE_YAML, "PyYAML not installed (runs inside the ElastAlert2 image)")

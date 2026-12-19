@@ -25,7 +25,7 @@ inputs:
     description: Directory with custom Python packages your rules use (alerters, rule types, enhancements), e.g. one containing custom_filters/.
     default: ""
   fail-on:
-    description: "Fail the step on: error (default), warn (also WARN), never (report only)."
+    description: "Fail the step on: error (default), warn (also WARN), never (report only). Any other value fails the step. A run that produces no report always fails."
     default: error
   rule-name-chars:
     description: "Special characters in rule names: error, warn (default) or off."
@@ -52,7 +52,7 @@ inputs:
     description: Upload the report directory as a workflow artifact.
     default: "true"
   artifact-name:
-    description: Name of the uploaded artifact.
+    description: Name of the uploaded artifact. Give each validation in the same workflow run its own name.
     default: elastalert2-validation-report
   self-tests:
     description: Also run the validator's own self-test fixtures (useful when pinning a new image).
@@ -61,7 +61,7 @@ inputs:
     description: Print commands, exit codes and output snippets.
     default: "false"
   email-to:
-    description: Optional. Comma-separated recipients of the report e-mail.
+    description: Optional. Comma-separated recipients of the report e-mail. Also needs email-from and smtp-host; a warning says so when one is missing.
     default: ""
   email-from:
     description: Sender of the report e-mail.
@@ -102,6 +102,16 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: Check inputs
+      shell: bash
+      env:
+        FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        case "$FAIL_ON" in
+          error|warn|never) ;;
+          *) echo "::error title=ElastAlert2 rule validation::fail-on must be error, warn or never (got '$FAIL_ON')"; exit 1 ;;
+        esac
+
     - name: Validate rules (ElastAlert2 image, network off)
       id: run
       shell: bash
@@ -122,6 +132,11 @@ runs:
       run: |
         set +e
         mkdir -p "$REPORT_DIR"
+        # Never read a report left by an earlier run (same job or workspace).
+        for name in validation-report.json validation-report.md validation-summary.md \
+                    validation-report.csv validation-junit.xml validation-summary.html validation-report.html; do
+          rm -f "$REPORT_DIR/$name"
+        done
         docker pull -q "$ELASTALERT2_IMAGE" > /dev/null
         self_tests="/no-self-tests"
         if [ "$SELF_TESTS" = "true" ]; then self_tests="/validator/schema-tests"; fi

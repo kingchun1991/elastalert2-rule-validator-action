@@ -241,12 +241,12 @@ def _banner(summary: dict) -> str:
     self_failed = summary.get("schema_tests_fail", 0)
     if summary.get("deploy_allowed"):
         strong, _soft, text = STATUS["PASS"]
-        headline = "READY - no ERROR"
-        detail = "WARN rows are allowed. The rules can go to the next environment."
+        headline = "PASSED - no ERROR"
+        detail = "WARN rows are allowed. Jobs that depend on this check (for example a deploy) can run."
     else:
         strong, _soft, text = STATUS["ERROR"]
         headline = f"BLOCKED - {errors} ERROR" + (f", {self_failed} failed self-test(s)" if self_failed else "")
-        detail = "Fix the ERROR rows below and create a new tag. Nothing is deployed from this tag."
+        detail = "Fix the ERROR rows below and run the check again. Jobs that depend on this check should not run."
     return (
         f'<tr><td bgcolor="{strong}" style="padding:14px 20px;{font(18, text, bold=True, family=True)}">'
         f"{esc(headline)}<br><span style=\"{font(13, text)}\">{esc(detail)}</span></td></tr>"

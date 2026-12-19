@@ -8,6 +8,10 @@ production, with networking switched off, so it never connects to
 Elasticsearch or OpenSearch and never sends an alert. Each rule is checked, run
 against sample logs when you provide them, and reported as **ERROR / WARN / PASS**.
 
+It needs a **Linux runner with Docker**: `ubuntu-*` GitHub-hosted runners, or a
+self-hosted Linux runner with Docker. Windows and macOS runners are not
+supported.
+
 * **Demo repository:** [elastalert2-rule-validator-demo](https://github.com/kingchun1991/elastalert2-rule-validator-demo)
 * **GitLab CI version:** [elastalert2-rule-validator-gitlab-ci](https://github.com/kingchun1991/elastalert2-rule-validator-gitlab-ci)
 
@@ -27,11 +31,16 @@ jobs:
           elastalert-image: jertel/elastalert2:2.31.0   # the version you run
 ```
 
-The job fails when a rule has an ERROR. For an image in a private registry,
-log in first, for example with `docker/login-action`. Every result shows in three places:
+The job fails when a rule has an ERROR, and always when no report could be
+produced (for example a misspelt `rules-dir` or an image that cannot be pulled).
+The action deploys nothing: make your deploy job depend on it (`needs:`). For an
+image in a private registry, log in first, for example with
+`docker/login-action`. Every result shows in three places:
 * the job summary;
-* annotations on the rule files in the pull request;
-* the `elastalert2-validation-report` artifact.
+* annotations on the rule files in the pull request. GitHub shows at most 10
+  error and 10 warning annotations per step; a notice counts the rest;
+* the `elastalert2-validation-report` artifact. Give each validation in the
+  same workflow run its own `artifact-name`.
 
 To use it as a whole job instead of a step, call the reusable workflow:
 
@@ -43,6 +52,9 @@ jobs:
       elastalert-image: jertel/elastalert2:2.31.0
 ```
 
+The reusable workflow of a release runs the action of the same release, so
+`validate.yml@v1.0.0` runs action `v1.0.0`.
+
 ## What gets checked
 
 | Level | You provide | Checks |
@@ -52,6 +64,11 @@ jobs:
 | **Log pattern** | + expected alert lines of a file-log alerter | the exact lines written, with `<*>` / `<DETECTED_TS>` / `re:` |
 
 Highlights:
+* **Nothing leaves the validator.** The container has no network, and every
+  ElastAlert process the validator starts also blocks socket connections and
+  host name lookups itself. This matters on runners with network access (the
+  GitLab template) and when a rule or `config.yaml` names a real cluster. A
+  custom module that tries to connect gets a `RUN_ERROR` that says so.
 * **Filters are simulated on the samples.** `term`, `terms`, `match`,
   `match_phrase`, `range`, `exists`, `prefix`, `wildcard`, `regexp` and `bool`
   are evaluated first, so a typo in a field name gives 0 alerts. ElastAlert's
@@ -96,7 +113,7 @@ validate/login_failures/expect/normal_day.json    # {"alerts": 0}
 | `elastalert-image` | `jertel/elastalert2:2.31.0` | image the checks run in (your version or mirror) |
 | `config-file` | | ElastAlert `config.yaml`, relative to the repository |
 | `custom-modules-dir` | | folder with custom Python packages your rules use, e.g. one containing `custom_filters/` |
-| `fail-on` | `error` | `error`, `warn` or `never` |
+| `fail-on` | `error` | `error`, `warn` or `never`. Any other value fails the step. No report always fails, even with `never` |
 | `rule-name-chars` | `warn` | special characters in rule names: `error`, `warn` or `off` |
 | `missing-custom-alerter` | `error` | custom alerter that cannot be imported: `error` or `warn` |
 | `min-run-every-seconds` | `60` | high-load limit |
@@ -105,8 +122,14 @@ validate/login_failures/expect/normal_day.json    # {"alerts": 0}
 | `report-dir` | `elastalert2-validation` | where the reports go |
 | `job-summary` | `true` | add the summary to the job summary |
 | `upload-report` | `true` | upload the report artifact |
+| `artifact-name` | `elastalert2-validation-report` | name of the report artifact; use a different one for each validation in a workflow run |
 | `self-tests` | `false` | also run the validator's own fixtures |
-| `email-to`, `email-from`, `smtp-host`, `smtp-port`, `smtp-starttls`, `smtp-username`, `smtp-password` | | optional report e-mail. GitHub-hosted runners block port 25 |
+| `debug` | `false` | print commands, exit codes and output snippets |
+| `email-to`, `email-from`, `smtp-host`, `smtp-port`, `smtp-starttls`, `smtp-username`, `smtp-password` | | optional report e-mail. `email-to` also needs `email-from` and `smtp-host`; a warning says when one is missing. GitHub-hosted runners block port 25 |
+
+`rule-name-chars`, `missing-custom-alerter` and the limits are checked too: a
+value the validator does not know stops the run with exit code 2 and the reason,
+instead of silently using the default.
 
 **Outputs:**
 * `status`: `PASSED`, `ERROR` or `NO_REPORT`.
@@ -120,6 +143,11 @@ Rules can use custom alerters, rule types or enhancements. Point
 reusable workflow, `custom-modules-repository` checks out another repository.
 Without the modules, a rule that references them reports
 `CUSTOM_ALERTER_MISSING`, because ElastAlert would not load it.
+
+The container has no network, so the validator cannot `pip install` what your
+modules import. If they need packages that are not in the ElastAlert2 image,
+build an image on top of it with those packages and pass it as
+`elastalert-image`.
 
 ## Reports
 
@@ -150,13 +178,23 @@ It uses the same image with networking off. Set `ELASTALERT2_IMAGE`,
   filter certainly excludes it. `query_string`, `script` and similar queries
   are not simulated. Mappings are unknown offline, so `term` on a `text` field
   is not flagged.
-* **Aggregation rules** never send alerts offline, so assert `{"matches": N}`.
+* **Aggregation rule types** (`metric_aggregation`, `spike_aggregation`,
+  `percentage_match`, and custom rule types with an aggregation query) ask the
+  cluster to compute the aggregation. `elastalert-test-rule` cannot do that from
+  sample documents, so their samples are not run: the rule gets the static
+  checks and a WARN `SAMPLE_NOT_SUPPORTED` instead of a test that always passes.
+* **`new_term` rules** load no term history offline: a value counts as new the
+  first time it appears in the sample.
+* **Alert aggregation** (`aggregation:` on any rule type) sends no alert
+  offline, so assert `{"matches": N}`.
 * **`hits`** is always 0 in ElastAlert's offline run summary.
 
 ## Versioning
 
 Use `@v1`, which follows the latest 1.x release, or pin an exact tag such as
-`@v1.0.0`.
+`@v1.0.0`. Release tags (`vX.Y.Z`) are never moved; only the major tag (`v1`)
+moves to the latest release. For the strongest guarantee, pin the full commit
+SHA of a release, as GitHub recommends for third-party actions.
 
 ## License
 

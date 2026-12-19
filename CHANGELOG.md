@@ -4,12 +4,22 @@
 
 First public release.
 
-- Composite action and reusable workflow.
-- Runs offline in the ElastAlert2 image (`--network none`); no alerter is created.
+- Composite action and reusable workflow. The reusable workflow runs the action
+  of the same release.
+- Runs offline in the ElastAlert2 image (`--network none`); no alerter is
+  created. Every ElastAlert process the validator starts also blocks socket
+  connections and host name lookups, and `new_term` rules load no term history,
+  so nothing reaches a cluster even on runners with network access.
 - Static checks: YAML, schema, rule and alerter load, filter syntax by query
-  type, Elasticsearch/OpenSearch load, plaintext secrets, duplicate names and
-  logic.
+  type, Elasticsearch/OpenSearch load, plaintext secrets (option names,
+  credentials and secret parameters in URLs, `Authorization` values), duplicate
+  names and logic.
 - Sample tests: OpenSearch/Elasticsearch exports, filter simulation, alert and
-  match counts, log patterns for custom file-log alerters.
+  match counts, log patterns for custom file-log alerters. Aggregation rule
+  types report `SAMPLE_NOT_SUPPORTED` (WARN) instead of a test that always
+  passes.
 - Reports: summary e-mail (works in Outlook and dark mode), searchable HTML,
-  CSV, JUnit, job summary and pull request annotations.
+  CSV, JUnit, job summary and pull request annotations (capped at GitHub's 10
+  per type, with a notice for the rest).
+- A run that produces no report always fails, and earlier reports are deleted
+  first. Unknown setting values stop the run with exit code 2.

@@ -1,0 +1,18 @@
+# new_term rules load 30 days of terms from the cluster when they start. The
+# validator never connects: the history is empty, so each value is new the
+# first time it appears in the sample. es_host names a cluster on purpose:
+# the offline guard blocks the connection (and the name lookup).
+name: new_term_offline_selftest
+type: new_term
+index: "auth-logs-*"
+es_host: "production-cluster.example.invalid"
+es_port: 9200
+fields:
+  - "user.name"
+realert:
+  minutes: 0
+filter:
+  - term:
+      event.action: "login"
+alert:
+  - debug

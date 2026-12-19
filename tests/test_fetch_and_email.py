@@ -134,8 +134,22 @@ class EmailTests(unittest.TestCase):
             subject = s.build_subject(
                 {"summary": {"total": 2, "pass": 2, "fail": 0, "warn": 0, "schema_tests_total": 5, "schema_tests_fail": 1}}
             )
-        self.assertIn("ERROR - deploy blocked", subject)
+        self.assertIn("ERROR - gate blocked", subject)
         self.assertIn("(0 ERROR, 0 WARN, 2 PASS; self-tests: 4/5 passed)", subject)
+
+    def test_incomplete_settings_warn(self):
+        import contextlib
+        import io
+
+        env = {"REPORT_EMAIL_TO": "ops@example.invalid", "REPORT_EMAIL_FROM": "", "REPORT_EMAIL_SMTP_HOST": "",
+               "GITHUB_ACTIONS": "true"}
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env), mock.patch.object(sys, "argv", ["send_report_email.py"]), \
+                contextlib.redirect_stdout(out):
+            code = s.main()
+        self.assertEqual(code, 0)
+        self.assertIn("::warning title=Report e-mail::report e-mail not sent: REPORT_EMAIL_FROM and "
+                      "REPORT_EMAIL_SMTP_HOST empty", out.getvalue())
 
     def test_reference_table_not_coloured_as_failure(self):
         html = s.markdown_to_html("| Error Code | Status |\n| --- | --- |\n| X | FAIL |\n")

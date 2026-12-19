@@ -8,6 +8,10 @@
 #
 # It checks out the calling repository (and optionally a repository with
 # custom modules), then runs the action. Pin @v1 or an exact tag.
+#
+# The action below is pinned to this release's own tag, so a caller that pins
+# validate.yml@vX.Y.Z also runs action vX.Y.Z. Every release updates this pin
+# (the CI job "release-pins" checks it against CHANGELOG.md and the tag).
 name: ElastAlert2 rule validation
 
 on:
@@ -59,8 +63,16 @@ on:
         type: string
         default: "10000"
       runs-on:
+        description: A Linux runner with Docker (the checks run in the ElastAlert2 image).
         type: string
         default: ubuntu-latest
+      artifact-name:
+        description: Name of the uploaded report artifact. Give each call in the same workflow run its own name.
+        type: string
+        default: elastalert2-validation-report
+      debug:
+        type: string
+        default: "false"
       email-to:
         type: string
         default: ""
@@ -118,7 +130,7 @@ jobs:
 
       - name: Validate
         id: validate
-        uses: kingchun1991/elastalert2-rule-validator-action@v1
+        uses: kingchun1991/elastalert2-rule-validator-action@v1.0.0
         with:
           rules-dir: ${{ inputs.rules-dir }}
           validate-dir: ${{ inputs.validate-dir }}
@@ -131,6 +143,8 @@ jobs:
           min-run-every-seconds: ${{ inputs.min-run-every-seconds }}
           max-buffer-time-minutes: ${{ inputs.max-buffer-time-minutes }}
           max-query-size: ${{ inputs.max-query-size }}
+          artifact-name: ${{ inputs.artifact-name }}
+          debug: ${{ inputs.debug }}
           email-to: ${{ inputs.email-to }}
           email-from: ${{ inputs.email-from }}
           smtp-host: ${{ inputs.smtp-host }}

@@ -3,6 +3,11 @@
 
 Nothing is sent: no Elasticsearch connection and no alerts. Rules are run
 against sample documents and the result is compared with expected output.
+Every ElastAlert process the validator starts runs with an offline guard
+(OFFLINE_GUARD below): socket connections and name lookups to other hosts
+raise an error, and `new_term` rules start with an empty term history instead
+of querying the cluster. This holds even when the job has network access (a
+GitLab runner) and a rule or config.yaml names a real cluster.
 
 Repository layout expected:
   rules/<rulename>.yml | rules/<rulename>.yaml
@@ -80,8 +85,11 @@ Multiple sample files:
       is an aggregated expectation: all sample outputs are concatenated and
       compared with it
 
-Exit code: 1 if any rule FAILs or any schema self-test fails; 0 otherwise.
-WARN rules do not fail the job.
+Exit code: 1 if any rule has an ERROR or any schema self-test fails; 2 if
+nothing could be checked (rules directory missing or empty, or an invalid
+VALIDATE_* setting); 0 otherwise. WARN rules do not fail the job. The JSON
+summary field `deploy_allowed` is true when there is no ERROR: the validator
+deploys nothing, so use it to gate your own deploy job.
 
 Only Python standard library modules are used (PyYAML and ElastAlert come
 from the image), so no extra OS packages are required in the ElastAlert2 image.
@@ -103,18 +111,107 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-TEST_RULE_BIN = os.environ.get("ELASTALERT_TEST_RULE_BIN", "elastalert-test-rule")
+TEST_RULE_DEFAULT = "elastalert-test-rule"
+TEST_RULE_BIN = os.environ.get("ELASTALERT_TEST_RULE_BIN", TEST_RULE_DEFAULT)
 MAX_CELL = 200
 DEBUG = os.environ.get("VALIDATE_DEBUG", "").strip().lower() in ("1", "true", "yes", "on")
+
+# Prepended to every Python program the validator runs with ElastAlert
+# (elastalert-test-rule and the load checks). The job may have network access
+# (GitLab runners do) and a rule or config.yaml may name a production cluster:
+#   * socket connections (except Unix sockets) and lookups of other host names
+#     fail, so no query and no alert can leave the process;
+#   * NewTermsRule would query the cluster for 30 days of terms when the rule
+#     loads; offline it starts with no history instead.
+OFFLINE_GUARD = r'''
+import socket as _vsock
+_V_MSG = "network access is disabled during offline rule validation"
+_v_connect = _vsock.socket.connect
+_v_connect_ex = _vsock.socket.connect_ex
+def _v_guard_connect(self, address):
+    if self.family == getattr(_vsock, "AF_UNIX", object()):
+        return _v_connect(self, address)
+    raise OSError(_V_MSG)
+def _v_guard_connect_ex(self, address):
+    if self.family == getattr(_vsock, "AF_UNIX", object()):
+        return _v_connect_ex(self, address)
+    raise OSError(_V_MSG)
+_vsock.socket.connect = _v_guard_connect
+_vsock.socket.connect_ex = _v_guard_connect_ex
+_v_getaddrinfo = _vsock.getaddrinfo
+def _v_guard_getaddrinfo(host, *args, **kwargs):
+    name = host.decode() if isinstance(host, bytes) else host
+    if name in (None, "", "localhost", "127.0.0.1", "::1"):
+        return _v_getaddrinfo(host, *args, **kwargs)
+    raise _vsock.gaierror(_V_MSG)
+_vsock.getaddrinfo = _v_guard_getaddrinfo
+def _v_lookup(real):
+    def lookup(name, *args, **kwargs):
+        if name in ("localhost", "127.0.0.1", "::1"):
+            return real(name, *args, **kwargs)
+        raise _vsock.gaierror(_V_MSG)
+    return lookup
+_vsock.gethostbyname = _v_lookup(_vsock.gethostbyname)
+_vsock.gethostbyname_ex = _v_lookup(_vsock.gethostbyname_ex)
+try:
+    from elastalert import ruletypes as _v_ruletypes
+    def _v_no_term_history(self, args=None):
+        for field in self.fields:
+            self.seen_values.setdefault(tuple(field) if isinstance(field, list) else field, [])
+    _v_ruletypes.NewTermsRule.get_all_terms = _v_no_term_history
+except Exception:
+    pass
+'''
+
+TEST_RULE_MAIN = r'''
+import sys
+try:
+    from elastalert.test_rule import main as _v_main
+except Exception as exc:
+    print("elastalert-test-rule is not available: %s" % exc, file=sys.stderr)
+    sys.exit(127)
+sys.argv = ["elastalert-test-rule"] + sys.argv[1:]
+sys.exit(_v_main())
+'''
+
+
+def test_rule_command(args: list[str]) -> list[str]:
+    """elastalert-test-rule with the offline guard (unless a stub binary is set)."""
+    if TEST_RULE_BIN != TEST_RULE_DEFAULT:
+        return [TEST_RULE_BIN, *args]
+    return [sys.executable, "-c", OFFLINE_GUARD + TEST_RULE_MAIN, *args]
+
 
 # Standardized, short error messages shown in the Notes column as "[CODE] message".
 # Detailed diagnostics stay in the report's notes_detail field and Actual Output.
 STATUS_ERROR = "ERROR"
 
+# Settings with a value the validator does not know. main() stops with exit
+# code 2 and lists them: a typo must not silently fall back to a default.
+CONFIG_PROBLEMS: list[str] = []
+
 
 def _env_choice(name: str, default: str, choices: tuple) -> str:
-    value = (os.environ.get(name) or default).strip().lower()
-    return value if value in choices else default
+    raw = os.environ.get(name) or ""
+    value = (raw or default).strip().lower()
+    if value in choices:
+        return value
+    CONFIG_PROBLEMS.append(f"{name}={raw!r} is not one of: {', '.join(choices)}")
+    return default
+
+
+def _env_int(name: str, default: int, minimum: int = 0) -> int:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        value = None
+    if value is None or value < minimum:
+        CONFIG_PROBLEMS.append(f"{name}={raw!r} is not a whole number >= {minimum}")
+        return default
+    return value
 
 
 # Organisation policies (environment variables / action inputs):
@@ -131,9 +228,9 @@ STATUS_RANK = {STATUS_ERROR: 0, "FAIL": 0, "WARN": 1, "PASS": 2}
 # Load limits for the ERROR checks on Elasticsearch/OpenSearch and engine load.
 # Agree them per organisation; override with environment variables.
 LOAD_LIMITS = {
-    "min_run_every_seconds": int(os.environ.get("VALIDATE_MIN_RUN_EVERY_SECONDS", "60")),
-    "max_buffer_time_minutes": int(os.environ.get("VALIDATE_MAX_BUFFER_TIME_MINUTES", "60")),
-    "max_query_size": int(os.environ.get("VALIDATE_MAX_QUERY_SIZE", "10000")),
+    "min_run_every_seconds": _env_int("VALIDATE_MIN_RUN_EVERY_SECONDS", 60),
+    "max_buffer_time_minutes": _env_int("VALIDATE_MAX_BUFFER_TIME_MINUTES", 60),
+    "max_query_size": _env_int("VALIDATE_MAX_QUERY_SIZE", 10000),
 }
 
 ERROR_CATALOG = [
@@ -218,7 +315,7 @@ ERROR_CATALOG = [
         "code": "RULE_PLAINTEXT_SECRET",
         "message": "Secret written in the rule",
         "status": "ERROR",
-        "meaning": "A password, token, API key or webhook URL is written as plain text in the rule file, so it is stored in git and visible to everyone with access. The report shows only the key and the length, never the value.",
+        "meaning": "A password, token, API key or webhook URL is written as plain text in the rule file, so it is stored in git and visible to everyone with access. Checked: option names that hold secrets, credentials in URLs (`user:password@host`), secret URL parameters (`?access_token=`, `?key=`) and `Authorization`/`Bearer` header values. The report shows only where it is and the length, never the value.",
         "fix": "Use an environment variable reference (for example `slack_webhook_url: ${SLACK_WEBHOOK_URL}`) set on the ElastAlert host, and rotate the exposed secret.",
     },
     {
@@ -355,6 +452,13 @@ ERROR_CATALOG = [
         "fix": "Add `validate/<rule>/expect/<sample-stem>.json`, for example `{\"alerts\": 1}`, or log-line patterns for a file-log alerter.",
     },
     {
+        "code": "SAMPLE_NOT_SUPPORTED",
+        "message": "Sample test not possible offline",
+        "status": "WARN",
+        "meaning": "The rule type asks Elasticsearch/OpenSearch to compute an aggregation (metric_aggregation, spike_aggregation, percentage_match, or a custom rule type with an aggregation query). elastalert-test-rule cannot answer an aggregation query from sample documents, so the samples were not run and their expect files not checked. A test that always passed would be false confidence. The static checks still ran.",
+        "fix": "Check the thresholds against a test cluster. Remove validate/<rule>/ to clear this warning, or keep it as documentation.",
+    },
+    {
         "code": "ORPHAN_TEST_DATA",
         "message": "Test data without rule",
         "status": "WARN",
@@ -466,6 +570,13 @@ def run_cmd(args: list[str], cwd: Path, timeout: int, env_overrides: dict | None
             "stderr": "",
             "error": f"timed out after {timeout}s",
         }
+
+
+def run_test_rule(args: list[str], cwd: Path, timeout: int, env_overrides: dict | None = None) -> dict:
+    """Run elastalert-test-rule with the offline guard; report the plain command."""
+    result = run_cmd(test_rule_command(args), cwd, timeout, env_overrides)
+    result["command"] = [TEST_RULE_BIN, *args]
+    return result
 
 
 def parse_json_lenient(text: str):
@@ -912,11 +1023,18 @@ def summarize_output(text: str) -> str:
 def extract_error_detail(text: str) -> str:
     """Pick the most useful error line from noisy ElastAlert output."""
     lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    for line in lines:
+        if "network access is disabled during offline rule validation" in line:
+            return (
+                "the rule, its config or a custom module tried to connect to the network; "
+                "blocked by the offline validation (" + " ".join(line.split())[:120] + ")"
+            )
 
     def is_noise(line: str) -> bool:
         lowered = line.lower()
         return (
-            line.startswith(("Traceback", "File ", "raise ", "self.", "INFO:", "To send them"))
+            line.endswith("Traceback (most recent call last):")
+            or line.startswith(("Traceback", "File ", "raise ", "self.", "INFO:", "To send them"))
             or lowered.startswith(
                 ("raise ", 'file "', "return ", "during handling", "the above exception")
             )
@@ -1263,35 +1381,79 @@ def describe_filter_result(info: dict | None) -> str:
 
 
 # --- Plaintext secrets --------------------------------------------------------
+# Option names that hold a secret (smtp_auth_password, datadog_app_key,
+# telegram_proxy_pass, an `Authorization` header, ...).
 SECRET_KEY_RE = re.compile(
-    r"(password|passwd|secret|token|webhook_url|api_?key|service_key|routing_key|integration_key|"
-    r"access_key|private_key|auth_key|opsgenie_key)",
+    r"(password|passwd|secret|token|webhook_url|api[_-]?key|app[_-]?key|service_key|routing_key|"
+    r"integration_key|access_key|private_key|auth_key|opsgenie_key|authorization|credential|"
+    r"(^|[_-])pass$|(^|[_-])pwd$)",
     re.IGNORECASE,
 )
+# Secrets inside a value, whatever the option is called.
+URL_USERINFO_RE = re.compile(r"\b[a-z][a-z0-9+.-]*://[^/\s:@?#]+:([^/\s@?#]+)@", re.IGNORECASE)
+URL_PARAM_RE = re.compile(r"[?&]([^=&#\s]+)=([^&#\s]*)")
+SECRET_URL_PARAM_RE = re.compile(
+    r"^(.*token|.*secret|.*password|passwd|pwd|.*api[_-]?key|key|sig|signature|auth)$", re.IGNORECASE
+)
+AUTH_VALUE_RE = re.compile(r"^\s*(bearer|basic|token|apikey|api-key|ssws|splunk)\s+\S{8,}", re.IGNORECASE)
+SECRET_SKIP_KEYS = ("filter", "query_key", "compare_key", "aggregation_key")
+
+
+def _is_env_reference(text: str) -> bool:
+    return "$" in text
+
+
+def _value_secret(text: str) -> str | None:
+    """Why a string value contains a secret, without the secret, or None."""
+    match = URL_USERINFO_RE.search(text)
+    if match and match.group(1) and not _is_env_reference(match.group(1)):
+        return f"has a password in a URL ({len(text)} characters)"
+    for name, value in URL_PARAM_RE.findall(text):
+        if value and SECRET_URL_PARAM_RE.match(name) and not _is_env_reference(value):
+            return f"has a secret URL parameter '{name}' ({len(text)} characters)"
+    if AUTH_VALUE_RE.match(text) and not _is_env_reference(text):
+        return f"has a literal Authorization value ({len(text)} characters)"
+    return None
 
 
 def secret_findings(node, path: str = "") -> list[str]:
-    """Keys that look like secrets with a literal value (no $ENV reference).
+    """Secrets written as literal values (no $ENV reference).
 
-    Only the key and the value's length are reported, never the value.
+    Only where the secret is and the value's length are reported, never the
+    value.
     """
     findings: list[str] = []
     if isinstance(node, dict):
         for key, value in node.items():
             here = f"{path}.{key}" if path else str(key)
-            if str(key) in ("filter", "query_key", "compare_key", "aggregation_key"):
+            if str(key) in SECRET_SKIP_KEYS:
                 continue
             if SECRET_KEY_RE.search(str(key)) and not str(key).endswith("_file"):
                 for item in _as_list(value):
-                    if isinstance(item, str) and item.strip() and "$" not in item:
+                    if isinstance(item, str) and item.strip() and not _is_env_reference(item):
                         findings.append(f"{here} has a literal value ({len(item)} characters)")
                         break
+                else:
+                    findings += _value_findings(value, here)
+            else:
+                findings += _value_findings(value, here)
             if isinstance(value, (dict, list)):
                 findings += secret_findings(value, here)
     elif isinstance(node, list):
         for index, item in enumerate(node):
             findings += secret_findings(item, f"{path}[{index}]")
     return findings
+
+
+def _value_findings(value, here: str) -> list[str]:
+    items = value if isinstance(value, list) else [value]
+    for index, item in enumerate(items):
+        if isinstance(item, str):
+            reason = _value_secret(item)
+            if reason:
+                where = f"{here}[{index}]" if isinstance(value, list) else here
+                return [f"{where} {reason}"]
+    return []
 
 
 def load_rule_data(rule: Path) -> dict | None:
@@ -1932,6 +2094,26 @@ LEADING_WILDCARD_RE = re.compile(r"(?:^|[\s(\[{:!+\-])[*?]+[^\s*?()\[\]{}:]")
 LEADING_DOT_STAR_RE = re.compile(r"^\.[*+?]")
 # Rule types that query aggregations instead of fetching documents.
 AGGREGATION_RULE_TYPES = {"metric_aggregation", "spike_aggregation", "percentage_match", "new_term"}
+# Rule types whose matches come from an aggregation query that
+# elastalert-test-rule cannot answer from sample documents (it mocks only the
+# search, count and terms queries). Custom rule types are recognised by the
+# `aggregation_query_element` they set when they load.
+AGGREGATION_QUERY_TYPES = {"metric_aggregation", "spike_aggregation", "percentage_match"}
+AGGREGATION_QUERY_CLASSES = {"MetricAggregationRule", "SpikeMetricAggregationRule", "PercentageMatchRule"}
+
+
+def uses_aggregation_query(rule_data: dict, load_check: dict | None) -> bool:
+    if load_check and load_check.get("aggregation_query"):
+        return True
+    rule_type = str(rule_data.get("type") or "")
+    return rule_type in AGGREGATION_QUERY_TYPES or rule_type.rsplit(".", 1)[-1] in AGGREGATION_QUERY_CLASSES
+
+
+def is_new_term_rule(rule_data: dict, load_check: dict | None) -> bool:
+    if load_check and load_check.get("rule_type") == "NewTermsRule":
+        return True
+    rule_type = str(rule_data.get("type") or "")
+    return rule_type == "new_term" or rule_type.endswith(".NewTermsRule")
 
 
 def _pattern_values(body, key: str):
@@ -2279,11 +2461,12 @@ LOAD_CHECK_MARKER = "ELASTALERT_LOAD_CHECK "
 # alerter class and its required options WITHOUT instantiating it: alerter
 # constructors may open network connections (Jira does), and nothing may be
 # sent from CI.
-LOAD_CHECK_CODE = r'''
+LOAD_CHECK_CODE = OFFLINE_GUARD + r'''
 import argparse, json, sys
 MARK = "ELASTALERT_LOAD_CHECK "
+info = {}
 def emit(errors, internal=""):
-    print(MARK + json.dumps({"errors": errors, "internal": internal}))
+    print(MARK + json.dumps(dict(info, errors=errors, internal=internal)))
     sys.exit(0)
 def one_line(exc):
     return " ".join(str(exc).split())
@@ -2312,6 +2495,8 @@ try:
     loader.load_modules(rule, argparse.Namespace(debug=True))
 except Exception as exc:
     emit(["rule type/enhancements: %s" % one_line(exc)])
+info["rule_type"] = type(rule["type"]).__name__
+info["aggregation_query"] = bool(rule.get("aggregation_query_element"))
 errors = []
 alert_field = rule.get("alert") or []
 if not isinstance(alert_field, list):
@@ -2342,7 +2527,7 @@ emit(errors)
 '''
 
 
-BATCH_CHECK_CODE = r'''
+BATCH_CHECK_CODE = OFFLINE_GUARD + r'''
 import argparse, json, sys
 MARK = "ELASTALERT_BATCH_CHECK "
 def one_line(exc, limit=2):
@@ -2382,6 +2567,8 @@ for item in job["rules"]:
     except Exception as exc:
         out["load_errors"].append("rule type/enhancements: %s" % one_line(exc))
         continue
+    out["rule_type"] = type(rule["type"]).__name__
+    out["aggregation_query"] = bool(rule.get("aggregation_query_element"))
     alert_field = rule.get("alert") or []
     if not isinstance(alert_field, list):
         alert_field = [alert_field]
@@ -2496,7 +2683,12 @@ def check_rule_loads(
         log_debug(f"load check skipped for {rule.name}: {payload['internal']}")
         return [], {"ran": False, "reason": payload["internal"]}
     errors = [str(e) for e in payload.get("errors") or []]
-    return errors, {"ran": True, "errors": errors}
+    return errors, {
+        "ran": True,
+        "errors": errors,
+        "rule_type": payload.get("rule_type"),
+        "aggregation_query": bool(payload.get("aggregation_query")),
+    }
 
 
 def validate_rule(
@@ -2559,10 +2751,16 @@ def validate_rule(
         }
         if schema_ok and not preflight_errors:
             load_errors = list(static_result.get("load_errors") or [])
-            result["load_check"] = {"ran": True, "batch": True, "errors": load_errors}
+            result["load_check"] = {
+                "ran": True,
+                "batch": True,
+                "errors": load_errors,
+                "rule_type": static_result.get("rule_type"),
+                "aggregation_query": bool(static_result.get("aggregation_query")),
+            }
     else:
-        schema = run_cmd(
-            [TEST_RULE_BIN, "--config", str(config_path), "--schema-only", str(rule)],
+        schema = run_test_rule(
+            ["--config", str(config_path), "--schema-only", str(rule)],
             repo_root,
             timeout,
         )
@@ -2635,6 +2833,20 @@ def validate_rule(
         result["actual_output"] = "valid"
         return finish(result)
 
+    rule_data = load_rule_data(rule) or {}
+    if uses_aggregation_query(rule_data, result["load_check"]):
+        result["status"] = "WARN"
+        result["test_level"] = "Static"
+        result["expected_output"] = "valid YAML and schema, loadable rule and alerters"
+        result["actual_output"] = "valid; samples not run"
+        result["notes"] = error_note("SAMPLE_NOT_SUPPORTED")
+        result["notes_detail"] = (
+            f"type {rule_data.get('type')}: the rule's matches come from an Elasticsearch aggregation "
+            f"that elastalert-test-rule cannot compute from sample documents, so {len(samples)} sample "
+            "file(s) were not run and no expect file was checked; static checks only"
+        )
+        return finish(result)
+
     pairing, leftovers = pair_expectations(samples, expects)
     aggregated = bool(pairing) and all(isinstance(value, list) for value in pairing.values())
     matched_alerters = select_custom_alerters(rule_text, custom_alerters or [])
@@ -2665,7 +2877,6 @@ def validate_rule(
         )
 
     timestamp_field = rule_timestamp_field(rule_text)
-    rule_data = load_rule_data(rule) or {}
     rule_filters = rule_data.get("filter") if "filter" in rule_data else None
     aggregation_rule = bool(rule_data.get("aggregation"))
     work_root = Path(tempfile.mkdtemp(prefix="elastalert-samples-"))
@@ -2698,9 +2909,8 @@ def validate_rule(
             if prepared["path"] is not None:
                 # 1) Debug-mode run: no alerter is created. Gives the run summary
                 #    (matches) and the alerts ElastAlert raised after silencing.
-                debug_run = run_cmd(
+                debug_run = run_test_rule(
                     [
-                        TEST_RULE_BIN,
                         "--config",
                         str(config_path),
                         "--data",
@@ -2741,9 +2951,8 @@ def validate_rule(
                     env_overrides, capture_paths, capture_dirs = build_capture_env(
                         log_alerters, rule_text, work_root / f"log_{sample_index:03d}_{safe_stem}"
                     )
-                    alert_run = run_cmd(
+                    alert_run = run_test_rule(
                         [
-                            TEST_RULE_BIN,
                             "--config",
                             str(config_path),
                             "--data",
@@ -2887,6 +3096,13 @@ def validate_rule(
         result["notes"] = error_notes(["NO_EXPECT"])
         result["notes_detail"] = "sample output shown, not asserted: add expect/<sample>.json"
 
+    if is_new_term_rule(rule_data, result["load_check"]):
+        history_note = (
+            "new_term offline: no term history is loaded from the cluster, so a value counts as new "
+            "the first time it appears in the sample"
+        )
+        detail = result["notes_detail"]
+        result["notes_detail"] = f"{detail}; {history_note}" if detail else history_note
     if log_mode:
         capture_note = (
             "file-log alerter output captured (--alert on a rule copy limited to that "
@@ -3064,7 +3280,7 @@ TEST_LEVEL_ROWS = [
 
 
 ISSUE_CODE_RE = re.compile(r"\[([A-Z][A-Z0-9_]+)\]")
-SUMMARY_MAX_ACTION_ROWS = int(os.environ.get("VALIDATE_SUMMARY_MAX_ROWS", "200"))
+SUMMARY_MAX_ACTION_ROWS = _env_int("VALIDATE_SUMMARY_MAX_ROWS", 200, minimum=1)
 
 
 def issue_codes(row: dict) -> list[str]:
@@ -3077,9 +3293,9 @@ def issue_codes(row: dict) -> list[str]:
 
 def _gate_line(summary: dict) -> str:
     if summary.get("deploy_allowed"):
-        return "**Deploy gate: OPEN** - no ERROR (WARN is allowed)."
+        return "**Gate: PASSED** - no ERROR (WARN is allowed); jobs that depend on this check can run."
     blocked = summary.get("error", 0) + summary.get("schema_tests_fail", 0)
-    return f"**Deploy gate: BLOCKED** - {blocked} ERROR; fix them and create a new tag."
+    return f"**Gate: BLOCKED** - {blocked} ERROR; fix them and run the check again."
 
 
 def _short(text: str, limit: int = 160) -> str:
@@ -3482,14 +3698,26 @@ def _gh_escape(value: str, prop: bool = False) -> str:
     return value
 
 
+# GitHub shows at most 10 error and 10 warning annotations per step and drops
+# the rest without notice. Rows are sorted ERROR first; the remainder is
+# counted in one notice that points to the job summary and the report.
+ANNOTATIONS_PER_LEVEL = 10
+
+
 def emit_github_annotations(results: list[dict], rules_dir: Path, repo_root: Path) -> None:
     """FAIL/WARN rules as GitHub annotations on the rule file (pull request diff view)."""
     if os.environ.get("GITHUB_ACTIONS") != "true":
         return
+    shown = {"error": 0, "warning": 0}
+    hidden = {"error": 0, "warning": 0}
     for r in results:
         level = {STATUS_ERROR: "error", "FAIL": "error", "WARN": "warning"}.get(r.get("status", ""))
         if not level:
             continue
+        if shown[level] >= ANNOTATIONS_PER_LEVEL:
+            hidden[level] += 1
+            continue
+        shown[level] += 1
         path = r.get("path") or os.path.relpath(rules_dir / r["rule_file"], repo_root)
         message = r.get("notes", "")
         if r.get("notes_detail"):
@@ -3497,6 +3725,13 @@ def emit_github_annotations(results: list[dict], rules_dir: Path, repo_root: Pat
         print(
             f"::{level} file={_gh_escape(path, True)},"
             f"title={_gh_escape(str(r.get('rule_name')), True)}::{_gh_escape(message[:900])}",
+            flush=True,
+        )
+    if hidden["error"] or hidden["warning"]:
+        print(
+            f"::notice title=More findings::{hidden['error']} more ERROR and {hidden['warning']} more WARN "
+            f"rule(s) are not annotated (GitHub shows {ANNOTATIONS_PER_LEVEL} per type); "
+            "see the job summary or the report artifact for all of them",
             flush=True,
         )
 
@@ -3510,6 +3745,19 @@ def write_github_step_summary(md_text: str) -> None:
             handle.write(md_text + "\n")
     except OSError as exc:
         log_debug(f"cannot write GITHUB_STEP_SUMMARY: {exc}")
+
+
+# Every file main() writes into --report-dir. main() deletes them first; the
+# GitHub Action and the GitLab template do the same before the run starts.
+REPORT_FILES = (
+    "validation-report.json",
+    "validation-report.md",
+    "validation-summary.md",
+    "validation-report.csv",
+    "validation-junit.xml",
+    "validation-summary.html",
+    "validation-report.html",
+)
 
 
 def main() -> int:
@@ -3547,7 +3795,7 @@ def main() -> int:
     parser.add_argument(
         "--jobs",
         type=int,
-        default=int(os.environ.get("VALIDATE_JOBS", "0") or 0),
+        default=_env_int("VALIDATE_JOBS", 0),
         help="Rules validated in parallel (default: number of CPUs, at most 8; env VALIDATE_JOBS)",
     )
     parser.add_argument(
@@ -3566,11 +3814,23 @@ def main() -> int:
     validate_dir = Path(args.validate_dir).resolve()
     report_dir = Path(args.report_dir).resolve()
     report_dir.mkdir(parents=True, exist_ok=True)
+    # A report left by an earlier run must never be read as this run's result.
+    for name in REPORT_FILES:
+        try:
+            (report_dir / name).unlink()
+        except FileNotFoundError:
+            pass
+
+    if CONFIG_PROBLEMS:
+        for problem in CONFIG_PROBLEMS:
+            print(f"ERROR: invalid setting: {problem}", file=sys.stderr)
+        print("ERROR: no rule was checked; fix the settings above", file=sys.stderr)
+        return 2
 
     log_debug(f"debug enabled (VALIDATE_DEBUG={os.environ.get('VALIDATE_DEBUG')!r})")
     log_debug(f"test-rule binary: {TEST_RULE_BIN}")
     log_debug(f"repo_root={repo_root} rules_dir={rules_dir} validate_dir={validate_dir}")
-    log_debug("Elasticsearch connection: not used (schema-only and --data offline modes)")
+    log_debug("Elasticsearch connection: not used (offline guard: no socket connection to other hosts)")
 
     if not rules_dir.is_dir():
         print(f"ERROR: rules directory not found: {rules_dir}", file=sys.stderr)
@@ -3732,9 +3992,9 @@ def main() -> int:
     )
 
     if not summary["deploy_allowed"]:
-        print("RESULT: ERROR - deploy blocked (rule ERRORs or failed self-tests)", flush=True)
+        print("RESULT: ERROR - gate blocked (rule ERRORs or failed self-tests)", flush=True)
         return 1
-    print("RESULT: PASSED - deploy allowed (no ERROR)", flush=True)
+    print("RESULT: PASSED - gate open (no ERROR)", flush=True)
     return 0
 
 
