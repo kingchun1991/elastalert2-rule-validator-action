@@ -106,10 +106,14 @@ class PackClientTests(unittest.TestCase):
 
 class FetchArgsTests(unittest.TestCase):
     def test_default_ref_order(self):
-        with mock.patch.dict(os.environ, {"MODULES_REPO_REF": "", "CI_COMMIT_TAG": "i1.2.3"}):
+        # Independent of the CI run the tests are in (a tag run sets GITHUB_REF_*).
+        clean = {"MODULES_REPO_REF": "", "CI_COMMIT_TAG": "", "GITHUB_REF_TYPE": "", "GITHUB_REF_NAME": ""}
+        with mock.patch.dict(os.environ, dict(clean, CI_COMMIT_TAG="i1.2.3")):
             self.assertEqual(f.default_ref(""), "i1.2.3")
             self.assertEqual(f.default_ref("pinned"), "pinned")
-        with mock.patch.dict(os.environ, {"MODULES_REPO_REF": "", "CI_COMMIT_TAG": ""}):
+        with mock.patch.dict(os.environ, dict(clean, GITHUB_REF_TYPE="tag", GITHUB_REF_NAME="v2.0.0")):
+            self.assertEqual(f.default_ref(""), "v2.0.0")
+        with mock.patch.dict(os.environ, clean):
             self.assertEqual(f.default_ref(""), "HEAD")
 
     def test_invalid_method_from_env_is_rejected(self):
