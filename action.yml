@@ -1,8 +1,5 @@
 name: ElastAlert2 Rule Validator
-description: >-
-  Validate ElastAlert2 rules offline in the ElastAlert2 image - schema, alerter
-  load, filter syntax, Elasticsearch/OpenSearch load, secrets, sample-log tests -
-  with an ERROR / WARN / PASS report. No Elasticsearch connection, no alert sent.
+description: "Test ElastAlert2 rules offline in CI: schema, filters, heavy queries, secrets and sample logs. No real alert is sent."
 author: kingchun1991
 branding:
   icon: check-square

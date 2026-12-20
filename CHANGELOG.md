@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.0.1
+
+- Shorter `description` in `action.yml`, so the action can be listed on
+  GitHub Marketplace (which allows fewer than 125 characters).
+- The reusable workflow runs action `v1.0.1`.
+- No change to the checks, the reports or the validator files.
+
 ## v1.0.0
 
 First public release.

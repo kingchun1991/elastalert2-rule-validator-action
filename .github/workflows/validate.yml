@@ -137,7 +137,7 @@ jobs:
 
       - name: Validate
         id: validate
-        uses: kingchun1991/elastalert2-rule-validator-action@v1.0.0
+        uses: kingchun1991/elastalert2-rule-validator-action@v1.0.1
         with:
           rules-dir: ${{ inputs.rules-dir }}
           validate-dir: ${{ inputs.validate-dir }}
