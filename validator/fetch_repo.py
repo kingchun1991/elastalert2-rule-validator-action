@@ -896,7 +896,9 @@ def pack_fetch(
 # ---------------------------------------------------------------------------
 
 
-def print_shell_equivalents(project: str, ref: str, token_kind: str, force: bool = False) -> None:
+def print_shell_equivalents(
+    project: str, ref: str, token_kind: str, force: bool = False, dest: str = ".deps/modules"
+) -> None:
     if not (DEBUG or force):
         return
     username = auth_username(token_kind)
@@ -911,7 +913,7 @@ def print_shell_equivalents(project: str, ref: str, token_kind: str, force: bool
     print(
         "[DEBUG] shell equivalent 2: git clone --depth 1 --branch "
         f'{ref} "https://{username}:{token_var}@{host_var}/{project.strip("/")}.git" '
-        ".deps/modules",
+        f"{dest}",
         flush=True,
     )
     if not ssl_verify_enabled():
@@ -960,6 +962,7 @@ def print_diagnostics(
     token: str,
     context: ssl.SSLContext,
     errors: list[tuple[str, str]],
+    dest: str = ".deps/modules",
 ) -> None:
     username = auth_username(token_kind)
     web_url = repo_web_url(server, project)
@@ -994,7 +997,7 @@ def print_diagnostics(
         print(f"Method '{method}' failed: {redact(message, token)}", flush=True)
 
     probe_git_endpoint(web_url, username, token, ref, context)
-    print_shell_equivalents(project, ref, token_kind, force=True)
+    print_shell_equivalents(project, ref, token_kind, force=True, dest=dest)
     print("Hints:", flush=True)
     if PROVIDER == "github":
         print(
@@ -1170,7 +1173,7 @@ def main() -> int:
     )
 
     if DEBUG:
-        print_shell_equivalents(args.project, args.ref, token_kind)
+        print_shell_equivalents(args.project, args.ref, token_kind, dest=str(args.dest))
         probe_git_endpoint(web_url, username, token, args.ref, context)
 
     if args.method == "auto":
@@ -1206,7 +1209,7 @@ def main() -> int:
 
     if succeeded is None:
         print_diagnostics(
-            server, args.project, args.ref, token_kind, token, context, errors
+            server, args.project, args.ref, token_kind, token, context, errors, dest=str(args.dest)
         )
         raise SystemExit(
             f"ERROR: could not fetch {args.project} @ {args.ref} "

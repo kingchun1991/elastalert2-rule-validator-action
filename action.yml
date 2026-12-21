@@ -52,10 +52,10 @@ inputs:
     description: Name of the uploaded artifact. Give each validation in the same workflow run its own name.
     default: elastalert2-validation-report
   self-tests:
-    description: Also run the validator's own self-test fixtures (useful when pinning a new image).
+    description: Also run the validator's own self-test fixtures (useful when pinning a new image). debug true turns this on too.
     default: "false"
   debug:
-    description: Print commands, exit codes and output snippets.
+    description: "Debug mode: print commands, exit codes and output snippets, and run the validator's self-tests (the report then shows a SELF-TESTS tile)."
     default: "false"
   email:
     description: "Send the report by e-mail: false (default) or true. No SMTP relay is needed otherwise: the job summary, the annotations and the report artifact carry the full result. When true, set email-to, email-from and smtp-host (a warning names what is missing); the e-mail never changes the validation result."
@@ -146,7 +146,10 @@ runs:
         done
         docker pull -q "$ELASTALERT2_IMAGE" > /dev/null
         self_tests="/no-self-tests"
-        if [ "$SELF_TESTS" = "true" ]; then self_tests="/validator/schema-tests"; fi
+        # Debug mode also runs the validator's own fixtures (SELF-TESTS in the report).
+        if [ "$SELF_TESTS" = "true" ] || [ "$VALIDATE_DEBUG" = "true" ]; then
+          self_tests="/validator/schema-tests"
+        fi
         debug_arg=""
         if [ "$VALIDATE_DEBUG" = "true" ]; then debug_arg="--debug"; fi
         "$GITHUB_ACTION_PATH/run.sh" \

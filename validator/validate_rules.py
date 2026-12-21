@@ -71,9 +71,12 @@ Severity:
 
 Schema/unit self-tests:
   schema-tests/cases.json lists positive and negative rule fixtures. Each
-  fixture asserts the expected validator status and diagnostic, so these
-  cases are checked on every CI run without putting intentionally invalid
-  rules in rules/. Results appear in the report and email.
+  fixture asserts the expected validator status and diagnostic, without
+  putting intentionally invalid rules in rules/. They run when self-tests are
+  on (action input self-tests or debug, GitLab VALIDATE_DEBUG /
+  ELASTALERT2_SELF_TESTS). "expect_status_by_policy" gives the status a case
+  expects under a VALIDATE_RULE_NAME_CHARS / VALIDATE_MISSING_CUSTOM_ALERTER
+  value, so the same cases pass whatever the policy.
 
 Multiple sample files:
   Each sample file is executed in its own elastalert-test-rule invocation.
@@ -3154,6 +3157,12 @@ def run_schema_tests(
             continue
         case_id = str(case.get("id") or f"case_{index}")
         expected_status = str(case.get("expect_status") or "PASS").upper()
+        # A case can expect another status under a severity policy, e.g.
+        # "expect_status_by_policy": {"VALIDATE_RULE_NAME_CHARS": {"error": "ERROR"}}.
+        policies = {"VALIDATE_RULE_NAME_CHARS": RULE_NAME_POLICY, "VALIDATE_MISSING_CUSTOM_ALERTER": MISSING_ALERTER_POLICY}
+        for policy, by_value in (case.get("expect_status_by_policy") or {}).items():
+            if isinstance(by_value, dict) and policies.get(policy) in by_value:
+                expected_status = str(by_value[policies[policy]]).upper()
         if expected_status == "FAIL":  # older manifests used FAIL for the top severity
             expected_status = STATUS_ERROR
         description = str(case.get("description") or case.get("title") or case_id)
@@ -3291,11 +3300,29 @@ def issue_codes(row: dict) -> list[str]:
     return codes
 
 
+def shares(counts: list[int]) -> list[int]:
+    """Whole percentages that add up to exactly 100 (largest remainder; same as report_html.shares)."""
+    total = sum(counts)
+    if total <= 0:
+        return [0 for _ in counts]
+    result = [100 * count // total for count in counts]
+    order = sorted(range(len(counts)), key=lambda i: (-(100 * counts[i] % total), i))
+    for i in order[: 100 - sum(result)]:
+        result[i] += 1
+    return result
+
+
 def _gate_line(summary: dict) -> str:
     if summary.get("deploy_allowed"):
         return "**Gate: PASSED** - no ERROR (WARN is allowed); jobs that depend on this check can run."
-    blocked = summary.get("error", 0) + summary.get("schema_tests_fail", 0)
-    return f"**Gate: BLOCKED** - {blocked} ERROR; fix them and run the check again."
+    # Rule ERRORs and failed self-tests are counted apart, as in the HTML banner,
+    # so the number matches the ERROR column.
+    failed_tests = summary.get("schema_tests_fail", 0)
+    return (
+        f"**Gate: BLOCKED** - {summary.get('error', 0)} ERROR"
+        + (f", {failed_tests} failed self-test(s)" if failed_tests else "")
+        + "; fix them and run the check again."
+    )
 
 
 def _short(text: str, limit: int = 160) -> str:
@@ -3305,18 +3332,23 @@ def _short(text: str, limit: int = 160) -> str:
 
 def _overview_lines(results: list[dict], summary: dict, schema_tests: list[dict]) -> list[str]:
     rules = [r for r in results if not str(r.get("rule_name", "")).startswith("(no rule)")]
+    # The self-tests column only when the validator's own fixtures ran (self-tests: true).
+    head = "| ERROR | WARN | PASS | Rules checked |" + (" Schema self-tests |" if schema_tests else "")
+    orphans = len(results) - len(rules)  # validate/<name>/ with no rule: a WARN row, not a rule
+    checked = f"{len(rules)}" + (f" (+{orphans} test folder(s) with no rule)" if orphans else "")
+    row = f"| {summary['error']} | {summary['warn']} | {summary['pass']} | {checked} |" + (
+        f" {summary.get('schema_tests_pass', 0)}/{summary.get('schema_tests_total', 0)} passed |"
+        if schema_tests
+        else ""
+    )
     lines = [
         _gate_line(summary),
         "",
-        "| ERROR | WARN | PASS | Rules checked | Schema self-tests |",
-        "| --- | --- | --- | --- | --- |",
-        f"| {summary['error']} | {summary['warn']} | {summary['pass']} | {len(rules)} | "
-        + (
-            f"{summary.get('schema_tests_pass', 0)}/{summary.get('schema_tests_total', 0)} passed"
-            if schema_tests
-            else "-"
-        )
-        + " |",
+        head,
+        "| --- | --- | --- | --- |" + (" --- |" if schema_tests else ""),
+        row,
+        "",
+        COUNTED_ONCE,
         "",
         "### Test coverage",
         "",
@@ -3328,9 +3360,13 @@ def _overview_lines(results: list[dict], summary: dict, schema_tests: list[dict]
         level = row.get("test_level") or "Static"
         levels[level] = levels.get(level, 0) + 1
     order = ["Log pattern + Count", "Log pattern", "Count", "Summary", "Run (no expect)", "Static"]
-    for level in sorted(levels, key=lambda name: (order.index(name) if name in order else len(order), name)):
-        share = 100.0 * levels[level] / max(len(rules), 1)
-        lines.append(f"| {level} | {levels[level]} | {share:.0f}% |")
+    ordered = sorted(levels, key=lambda name: (order.index(name) if name in order else len(order), name))
+    for level, percent in zip(ordered, shares([levels[name] for name in ordered])):
+        # Never hide a count: 1 of 600 is "<1%", 599 of 600 is ">99%".
+        label = "<1%" if levels[level] and not percent else (
+            ">99%" if percent == 100 and levels[level] < len(rules) else f"{percent}%"
+        )
+        lines.append(f"| {level} | {levels[level]} | {label} |")
     return lines
 
 
@@ -3342,6 +3378,11 @@ def _issues_by_type_lines(results: list[dict]) -> list[str]:
     lines = ["### Issues by type", ""]
     if not by_code:
         return lines + ["No issues found.", ""]
+    lines += [
+        "Rules with each code. One rule can have more than one code, so these numbers can add up "
+        "to more than the ERROR / WARN totals above.",
+        "",
+    ]
     lines += [
         "| Severity | Error Code | Rules | Message | Examples |",
         "| --- | --- | --- | --- | --- |",
@@ -3379,8 +3420,11 @@ def _action_lines(results: list[dict], limit: int | None) -> list[str]:
         )
     if limit is not None and len(action) > limit:
         lines.append("")
+        rest = action[limit:]
+        errors = sum(1 for r in rest if r.get("status") == STATUS_ERROR)
+        parts = ", ".join(p for p in (f"{errors} ERROR" if errors else "", f"{len(rest) - errors} WARN" if len(rest) - errors else "") if p)
         lines.append(
-            f"... and {len(action) - limit} more ERROR/WARN rules: see the attached "
+            f"... and {len(rest)} more ({parts}): see the attached "
             "validation-report.csv / validation-report.md."
         )
     return lines
@@ -3423,13 +3467,36 @@ def _definition_lines(results: list[dict], only_seen: bool) -> list[str]:
     return lines
 
 
-def _limits_line() -> str:
+COUNTED_ONCE = (
+    "Each rule counts once, under its worst result: a rule with an ERROR and a WARN counts as ERROR."
+)
+HOW_IT_WORKS = (
+    "It runs offline in the ElastAlert2 image. It never connects to Elasticsearch or OpenSearch "
+    "and never sends an alert."
+)
+SAMPLE_LOGS_NOTE = (
+    "filters using term, terms, match, match_phrase, range, exists, prefix, wildcard, regexp or bool "
+    "are tested on your samples. For query_string, script and other types, every sample is kept, "
+    "so a PASS proves less."
+)
+
+
+def _limits_text(code: str = "`") -> str:
+    """The load limits, e.g. for the report footer (code="" for plain text)."""
     return (
-        "Load limits: `run_every` >= {min_run_every_seconds} s, `buffer_time` <= "
-        "{max_buffer_time_minutes} min, `max_query_size` <= {max_query_size} "
-        "(VALIDATE_MIN_RUN_EVERY_SECONDS / VALIDATE_MAX_BUFFER_TIME_MINUTES / "
+        "{c}run_every{c} at least {min_run_every_seconds} s, {c}buffer_time{c} at most "
+        "{max_buffer_time_minutes} min, {c}max_query_size{c} at most {max_query_size} "
+        "(VALIDATE_MIN_RUN_EVERY_SECONDS, VALIDATE_MAX_BUFFER_TIME_MINUTES, "
         "VALIDATE_MAX_QUERY_SIZE)."
-    ).format(**LOAD_LIMITS)
+    ).format(c=code, **LOAD_LIMITS)
+
+
+def _footnote_lines() -> list[str]:
+    return [
+        f"- **How this check works.** {HOW_IT_WORKS}",
+        f"- **Sample logs:** {SAMPLE_LOGS_NOTE}",
+        f"- **Load limits:** {_limits_text()}",
+    ]
 
 
 def render_summary_markdown(
@@ -3457,12 +3524,7 @@ def render_summary_markdown(
                 f"| {escape_cell(str(test.get('rule_name')))} | {escape_cell(test.get('expected_output', ''))} | "
                 f"{escape_cell(test.get('actual_output', ''))} |"
             )
-    lines += [
-        "",
-        "Offline run on sample data: no Elasticsearch, no alerts sent. "
-        "Common filter types (term, terms, match, match_phrase, range, exists, prefix, wildcard, regexp, bool) are simulated on the sample first; query_string, script and other types are not. " + _limits_line(),
-        "",
-    ]
+    lines += [""] + _footnote_lines() + [""]
     return "\n".join(lines)
 
 
@@ -3477,8 +3539,7 @@ def render_markdown(results: list[dict], summary: dict, schema_tests: list[dict]
         "",
         "## All Rules",
         "",
-        "Offline run on sample data: no Elasticsearch, no alerts sent. "
-        "Common filter types (term, terms, match, match_phrase, range, exists, prefix, wildcard, regexp, bool) are simulated on the sample first; query_string, script and other types are not. " + _limits_line(),
+        *_footnote_lines(),
         "",
         "| No. | Rule Name | Test Level | Expected Output | Actual Output | Status | Notes |",
         "| --- | --- | --- | --- | --- | --- | --- |",
@@ -3553,6 +3614,49 @@ def write_junit_report(results: list[dict], schema_tests: list[dict], path: Path
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def build_summary(results: list[dict], schema_tests: list[dict], duration_seconds: float | None) -> dict:
+    """Counts for every report. Each rule row counts once, under its status."""
+    error_count = sum(1 for r in results if r["status"] == STATUS_ERROR)
+    summary = {
+        "total": len(results),
+        "error": error_count,
+        "fail": error_count,  # kept for older readers of the JSON report
+        "warn": sum(1 for r in results if r["status"] == "WARN"),
+        "pass": sum(1 for r in results if r["status"] == "PASS"),
+        "schema_tests_total": len(schema_tests),
+        "schema_tests_pass": sum(1 for r in schema_tests if r["status"] == "PASS"),
+        "schema_tests_fail": sum(1 for r in schema_tests if r["status"] == "FAIL"),
+        "load_limits": LOAD_LIMITS,
+        # Severity policies of this run (they decide two codes' severity).
+        "policies": {
+            "VALIDATE_RULE_NAME_CHARS": RULE_NAME_POLICY,
+            "VALIDATE_MISSING_CUSTOM_ALERTER": MISSING_ALERTER_POLICY,
+        },
+        "duration_seconds": duration_seconds,
+    }
+    summary["deploy_allowed"] = summary["error"] == 0 and summary["schema_tests_fail"] == 0
+    return summary
+
+
+def write_report_files(report: dict, report_dir: Path) -> tuple[str, list[str]]:
+    """Write every report from one report dict; returns (summary Markdown, file names)."""
+    results, summary, schema_tests = report["rules"], report["summary"], report["schema_tests"]
+    json_path = report_dir / "validation-report.json"
+    md_path = report_dir / "validation-report.md"
+    summary_path = report_dir / "validation-summary.md"
+    csv_path = report_dir / "validation-report.csv"
+    junit_path = report_dir / "validation-junit.xml"
+    json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    md_path.write_text(render_markdown(results, summary, schema_tests), encoding="utf-8")
+    summary_text = render_summary_markdown(results, summary, schema_tests)
+    summary_path.write_text(summary_text, encoding="utf-8")
+    write_csv_report(results, csv_path)
+    write_junit_report(results, schema_tests, junit_path)
+    html_files = write_html_reports(report, report_dir)
+    names = [summary_path.name, md_path.name, csv_path.name, json_path.name, junit_path.name, *html_files]
+    return summary_text, names
+
+
 def write_html_reports(report: dict, report_dir: Path) -> list[str]:
     """validation-summary.html (e-mail body) and validation-report.html (artifact)."""
     try:
@@ -3560,7 +3664,7 @@ def write_html_reports(report: dict, report_dir: Path) -> list[str]:
     except ImportError as exc:  # report_html.py not copied next to this script
         log_debug(f"HTML report skipped: {exc}")
         return []
-    note = _limits_line().replace("`", "")
+    note = _limits_text(code="")
     (report_dir / "validation-summary.html").write_text(
         report_html.render_html(report, ERROR_CATALOG, STATUS_RANK, "summary", SUMMARY_MAX_ACTION_ROWS, note),
         encoding="utf-8",
@@ -3938,21 +4042,7 @@ def main() -> int:
         log_debug(f"schema tests directory not found: {schema_tests_dir}")
 
     schema_tests = sort_report_rows(schema_tests)
-    error_count = sum(1 for r in results if r["status"] == STATUS_ERROR)
-    summary = {
-        "total": len(results),
-        "error": error_count,
-        "fail": error_count,  # kept for older readers of the JSON report
-        "warn": sum(1 for r in results if r["status"] == "WARN"),
-        "pass": sum(1 for r in results if r["status"] == "PASS"),
-        "schema_tests_total": len(schema_tests),
-        "schema_tests_pass": sum(1 for r in schema_tests if r["status"] == "PASS"),
-        "schema_tests_fail": sum(1 for r in schema_tests if r["status"] == "FAIL"),
-        "load_limits": LOAD_LIMITS,
-        "duration_seconds": round(time.time() - started, 1),
-    }
-    summary["deploy_allowed"] = summary["error"] == 0 and summary["schema_tests_fail"] == 0
-
+    summary = build_summary(results, schema_tests, round(time.time() - started, 1))
     ci = ci_metadata()
     report = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -3960,29 +4050,16 @@ def main() -> int:
         "commit_tag": ci.get("tag"),
         "commit_sha": ci.get("commit"),
         "summary": summary,
+        # The severity each code had in this run (after the policies above).
+        "code_severity": {entry["code"]: entry["status"] for entry in ERROR_CATALOG},
         "rules": results,
         "schema_tests": schema_tests,
     }
-
-    json_path = report_dir / "validation-report.json"
-    md_path = report_dir / "validation-report.md"
-    summary_path = report_dir / "validation-summary.md"
-    csv_path = report_dir / "validation-report.csv"
-    json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    md_path.write_text(render_markdown(results, summary, schema_tests), encoding="utf-8")
-    summary_text = render_summary_markdown(results, summary, schema_tests)
-    summary_path.write_text(summary_text, encoding="utf-8")
-    write_csv_report(results, csv_path)
-    junit_path = report_dir / "validation-junit.xml"
-    write_junit_report(results, schema_tests, junit_path)
-    html_files = write_html_reports(report, report_dir)
+    summary_text, written = write_report_files(report, report_dir)
 
     print("")
     print(summary_text)
-    ok(
-        "reports written: "
-        + ", ".join([summary_path.name, md_path.name, csv_path.name, json_path.name, junit_path.name, *html_files])
-    )
+    ok("reports written: " + ", ".join(written))
     emit_github_annotations(results, rules_dir, repo_root)
     write_github_step_summary(summary_text)
     print(

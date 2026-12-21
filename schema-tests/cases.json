@@ -48,7 +48,12 @@
       "expect_note_contains": [
         "CUSTOM_ALERTER_MISSING"
       ],
-      "description": "A dotted custom alerter that is not importable: ElastAlert would not load the rule (VALIDATE_MISSING_CUSTOM_ALERTER=error)"
+      "description": "A dotted custom alerter that is not importable: ElastAlert would not load the rule (VALIDATE_MISSING_CUSTOM_ALERTER=error)",
+      "expect_status_by_policy": {
+        "VALIDATE_MISSING_CUSTOM_ALERTER": {
+          "warn": "WARN"
+        }
+      }
     },
     {
       "id": "special_chars",
@@ -60,7 +65,12 @@
         "RULE_NAME_SPECIAL_CHAR",
         "FILTER_SPECIAL_CHAR"
       ],
-      "description": "Special characters in the name (VALIDATE_RULE_NAME_CHARS=warn) and match_phrase punctuation"
+      "description": "Special characters in the name (VALIDATE_RULE_NAME_CHARS=warn) and match_phrase punctuation",
+      "expect_status_by_policy": {
+        "VALIDATE_RULE_NAME_CHARS": {
+          "error": "ERROR"
+        }
+      }
     },
     {
       "id": "special_chars_control",

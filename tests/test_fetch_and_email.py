@@ -15,7 +15,10 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "validator"))
+# validator/ in the action repository; scripts/ where the files are vendored
+# (for example a GitLab repository that keeps them in scripts/).
+VALIDATOR = ROOT / "validator" if (ROOT / "validator" / "validate_rules.py").is_file() else ROOT / "scripts"
+sys.path.insert(0, str(VALIDATOR))
 
 import fetch_repo as f  # noqa: E402
 import send_report_email as s  # noqa: E402
@@ -119,7 +122,7 @@ class FetchArgsTests(unittest.TestCase):
     def test_invalid_method_from_env_is_rejected(self):
         env = {**os.environ, "MODULES_FETCH_METHOD": "gti", "CI_JOB_TOKEN": "x", "CI_SERVER_URL": "https://gitlab.invalid"}
         proc = subprocess.run(
-            [sys.executable, str(ROOT / "validator" / "fetch_repo.py"), "--project", "g/p", "--dest", "/tmp/x"],
+            [sys.executable, str(VALIDATOR / "fetch_repo.py"), "--project", "g/p", "--dest", "/tmp/x"],
             env=env, capture_output=True, text=True,
         )
         self.assertNotEqual(proc.returncode, 0)
@@ -164,7 +167,7 @@ class EmailTests(unittest.TestCase):
 class OutlookSafeHtmlTests(unittest.TestCase):
     """The e-mail HTML must render in old Outlook desktop (Word engine)."""
 
-    def render(self, variant="summary"):
+    def render(self, variant="summary", self_tests_total=2):
         import report_html
         import validate_rules as v
 
@@ -177,7 +180,8 @@ class OutlookSafeHtmlTests(unittest.TestCase):
              "notes": "", "notes_detail": "", "expected_output": "", "actual_output": ""},
         ]
         report = {"summary": {"error": 1, "warn": 1, "pass": 1, "total": 3, "deploy_allowed": False,
-                              "schema_tests_total": 2, "schema_tests_pass": 2, "schema_tests_fail": 0},
+                              "schema_tests_total": self_tests_total, "schema_tests_pass": self_tests_total,
+                              "schema_tests_fail": 0, "duration_seconds": 1.9},
                   "rules": rows, "schema_tests": [], "ci": {"project": "g/p", "tag": "i1", "url": "https://ci.example/job/1"},
                   "generated_at": "2026-12-18T00:00:00+00:00"}
         return report_html.render_html(report, v.ERROR_CATALOG, v.STATUS_RANK, variant, 200, "limits")
@@ -228,6 +232,66 @@ class OutlookSafeHtmlTests(unittest.TestCase):
         html_text = self.render()
         for word in (">ERROR<", ">WARN<", "BLOCKED"):
             self.assertIn(word, html_text)
+
+    def test_self_tests_tile_only_when_self_tests_ran(self):
+        normal = self.render(self_tests_total=0)
+        self.assertNotIn("SELF-TESTS", normal)
+        self.assertEqual(normal.count('width="24%"'), 4)   # four tiles fill the row
+        self.assertIn("checked in 1.9 s", normal)           # run time moves to RULES
+        with_tests = self.render(self_tests_total=2)
+        self.assertIn("SELF-TESTS", with_tests)
+        self.assertIn("2/2", with_tests)
+        self.assertEqual(with_tests.count('width="19%"'), 5)
+
+    def test_issue_counts_explained_and_footer_in_plain_parts(self):
+        import report_html
+        import validate_rules as v
+
+        html_text = self.render()
+        self.assertIn("One rule can have more than one code", html_text)
+        for label in ("How this check works.", "Sample logs:", "Load limits:", "Attached:"):
+            self.assertIn(f"<b>{label}</b>", html_text)
+        self.assertNotIn("<b>Attached:</b>", self.render("full"))  # the full report has no attachments
+        # One wording for the e-mail and the Markdown reports.
+        self.assertEqual(report_html.HOW_IT_WORKS, v.HOW_IT_WORKS)
+        self.assertEqual(report_html.COUNTED_ONCE, v.COUNTED_ONCE)
+        self.assertIn("Each rule counts once, under its worst result", html_text)
+        self.assertEqual(report_html.SAMPLE_LOGS_NOTE, v.SAMPLE_LOGS_NOTE)
+
+    def test_shares_add_up_to_100(self):
+        import random
+        import report_html
+        import validate_rules as v
+
+        self.assertEqual(report_html.shares([15, 8, 5]), [54, 28, 18])  # not 54 + 29 + 18 = 101
+        self.assertEqual(report_html.shares([1, 1, 1]), [34, 33, 33])
+        self.assertEqual(report_html.shares([0, 0, 0]), [0, 0, 0])
+        self.assertEqual(report_html.shares([0, 3, 0]), [0, 100, 0])
+        self.assertEqual(report_html.bar_widths([1, 0, 499]), [1, 0, 99])  # visible, still 100
+        rng = random.Random(7)
+        for _ in range(500):
+            counts = [rng.choice([0, 0, 1, 2, 3, 7, 50, 499]) for _ in range(rng.randint(1, 6))]
+            got = report_html.shares(counts)
+            self.assertEqual(got, v.shares(counts))
+            self.assertEqual(sum(got), 100 if sum(counts) else 0, counts)
+            self.assertTrue(all(p == 0 for c, p in zip(counts, got) if c == 0), counts)
+            if sum(counts):
+                self.assertEqual(sum(report_html.bar_widths(counts)), 100, counts)
+
+    def test_status_legend_adds_up_to_100(self):
+        import re
+        import report_html
+
+        legend = report_html._status_bar({"error": 15, "warn": 8, "pass": 5})
+        self.assertEqual([int(n) for n in re.findall(r"\((\d+)%\)", legend)], [54, 28, 18])
+        self.assertEqual(sum(int(n) for n in re.findall(r'width="(\d+)%" height="10"', legend)), 100)
+
+    def test_orphan_test_folders_explained_on_rules_tile(self):
+        import report_html
+
+        html_text = report_html._kpis({"error": 1, "warn": 2, "pass": 1}, rules_checked=3, orphans=1)
+        self.assertIn("+1 test folder(s) with no rule", html_text)
+        self.assertNotIn("with no rule", report_html._kpis({"error": 1}, rules_checked=1))
 
     def test_full_variant_has_every_rule_and_search(self):
         html_text = self.render("full")

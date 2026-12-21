@@ -53,7 +53,7 @@ jobs:
 ```
 
 The reusable workflow of a release runs the action of the same release, so
-`validate.yml@v1.0.0` runs action `v1.0.0`.
+`validate.yml@v1.0.2` runs action `v1.0.2`.
 
 ## What gets checked
 
@@ -123,8 +123,8 @@ validate/login_failures/expect/normal_day.json    # {"alerts": 0}
 | `job-summary` | `true` | add the summary to the job summary |
 | `upload-report` | `true` | upload the report artifact |
 | `artifact-name` | `elastalert2-validation-report` | name of the report artifact; use a different one for each validation in a workflow run |
-| `self-tests` | `false` | also run the validator's own fixtures |
-| `debug` | `false` | print commands, exit codes and output snippets |
+| `self-tests` | `false` | also run the validator's own fixtures (a maintainer check when you pin a new image; only then does the report show a SELF-TESTS tile) |
+| `debug` | `false` | debug mode: print commands, exit codes and output snippets, and run the self-tests too (SELF-TESTS tile in the report) |
 | `email` | `false` | send the report by e-mail, see [Report e-mail](#report-e-mail-optional) |
 | `email-to`, `email-from`, `smtp-host`, `smtp-port` (`587`), `smtp-starttls` (`true`), `smtp-username`, `smtp-password` | | e-mail settings, used only when `email` is `true` |
 
@@ -218,7 +218,7 @@ It uses the same image with networking off. Set `ELASTALERT2_IMAGE`,
 ## Versioning
 
 Use `@v1`, which follows the latest 1.x release, or pin an exact tag such as
-`@v1.0.0`. Release tags (`vX.Y.Z`) are never moved; only the major tag (`v1`)
+`@v1.0.2`. Release tags (`vX.Y.Z`) are never moved; only the major tag (`v1`)
 moves to the latest release. For the strongest guarantee, pin the full commit
 SHA of a release, as GitHub recommends for third-party actions.
 

@@ -71,6 +71,7 @@ on:
         type: string
         default: elastalert2-validation-report
       debug:
+        description: "Debug mode: print commands and output snippets, and run the validator's self-tests (SELF-TESTS in the report)."
         type: string
         default: "false"
       email:
@@ -137,7 +138,7 @@ jobs:
 
       - name: Validate
         id: validate
-        uses: kingchun1991/elastalert2-rule-validator-action@v1.0.1
+        uses: kingchun1991/elastalert2-rule-validator-action@v1.0.2
         with:
           rules-dir: ${{ inputs.rules-dir }}
           validate-dir: ${{ inputs.validate-dir }}

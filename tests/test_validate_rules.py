@@ -14,7 +14,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "validator"))
+# validator/ in the action repository; scripts/ where the files are vendored
+# (for example a GitLab repository that keeps them in scripts/).
+VALIDATOR = ROOT / "validator" if (ROOT / "validator" / "validate_rules.py").is_file() else ROOT / "scripts"
+sys.path.insert(0, str(VALIDATOR))
 
 import validate_rules as v  # noqa: E402
 
@@ -190,6 +193,30 @@ class ReportTests(unittest.TestCase):
         self.assertIn("## Schema Self-Tests", md)
         self.assertIn("0/1 passed", md)
 
+    def test_no_self_tests_column_when_self_tests_did_not_run(self):
+        summary = {"total": 0, "pass": 0, "error": 0, "warn": 0, "schema_tests_total": 0, "schema_tests_pass": 0, "schema_tests_fail": 0}
+        for md in (v.render_markdown([], summary, []), v.render_summary_markdown([], summary, [])):
+            self.assertNotIn("self-tests", md.lower())
+            self.assertIn("| ERROR | WARN | PASS | Rules checked |\n| --- | --- | --- | --- |", md)
+            self.assertIn("**How this check works.**", md)
+            self.assertIn("`run_every` at least 60 s", md)
+
+    def test_gate_line_keeps_rule_errors_and_self_tests_apart(self):
+        line = v._gate_line({"error": 15, "schema_tests_fail": 1, "deploy_allowed": False})
+        self.assertIn("15 ERROR, 1 failed self-test(s)", line)  # not "16 ERROR"
+        self.assertIn("- 15 ERROR;", v._gate_line({"error": 15, "deploy_allowed": False}))
+
+    def test_overview_counts_match(self):
+        rows = [{"rule_name": "a", "status": "ERROR", "test_level": "Static"},
+                {"rule_name": "b", "status": "WARN", "test_level": "Count"},
+                {"rule_name": "c", "status": "PASS", "test_level": "Count"},
+                {"rule_name": "(no rule) old", "status": "WARN", "test_level": "-"}]
+        summary = {"error": 1, "warn": 2, "pass": 1, "total": 4}
+        md = "\n".join(v._overview_lines(rows, summary, []))
+        self.assertIn("| 1 | 2 | 1 | 3 (+1 test folder(s) with no rule) |", md)
+        self.assertIn("| Count | 2 | 67% |", md)
+        self.assertIn("| Static | 1 | 33% |", md)
+
     def test_alert_missing_is_fail_in_catalog(self):
         self.assertEqual(v.ERROR_BY_CODE["ALERT_MISSING"]["status"], "ERROR")
         self.assertEqual(v.ERROR_BY_CODE["FILTER_SPECIAL_CHAR"]["status"], "WARN")
@@ -313,7 +340,7 @@ class CrossRuleTests(unittest.TestCase):
         v.SUMMARY_MAX_ACTION_ROWS = 2
         self.addCleanup(setattr, v, "SUMMARY_MAX_ACTION_ROWS", old)
         md = v.render_summary_markdown(rows, {"total": 5, "error": 5, "warn": 0, "pass": 0, "deploy_allowed": False})
-        self.assertIn("... and 3 more ERROR/WARN rules", md)
+        self.assertIn("... and 3 more (3 ERROR): see the attached", md)
 
     def test_csv_report(self):
         rows = self._report_rows()
@@ -464,7 +491,7 @@ class ReviewFixTests(unittest.TestCase):
         full_env = {k: val for k, val in os.environ.items() if not k.startswith("VALIDATE_")}
         full_env.update(env)
         return subprocess.run(
-            [sys.executable, str(ROOT / "validator" / "validate_rules.py"), *args],
+            [sys.executable, str(VALIDATOR / "validate_rules.py"), *args],
             env=full_env, capture_output=True, text=True, timeout=60, check=False,
         )
 

@@ -141,6 +141,49 @@ def chips(codes: list[str], catalog_by_code: dict) -> str:
     )
 
 
+def shares(counts: list[int]) -> list[int]:
+    """Whole percentages that add up to exactly 100 (largest remainder).
+
+    Rounding each share on its own can give 101% (15/8/5 of 28 -> 54+29+18).
+    Ties go to the earlier item (ERROR before WARN before PASS); a zero count
+    always stays 0%.
+    """
+    total = sum(counts)
+    if total <= 0:
+        return [0 for _ in counts]
+    result = [100 * count // total for count in counts]
+    order = sorted(range(len(counts)), key=lambda i: (-(100 * counts[i] % total), i))
+    for i in order[: 100 - sum(result)]:
+        result[i] += 1
+    return result
+
+
+def share_label(count: int, percent: int, total: int) -> str:
+    """A rounded share that never hides a count: 1 of 600 is "<1%", 599 of 600 is ">99%"."""
+    if count and not percent:
+        return "<1%"
+    if percent == 100 and count < total:
+        return ">99%"
+    return f"{percent}%"
+
+
+def more_rows_note(rows: list[dict]) -> str:
+    """'174 more (40 ERROR, 134 WARN)' for the rows a list leaves out."""
+    errors = sum(1 for r in rows if str(r.get("status")).upper() in ("ERROR", "FAIL"))
+    warnings = len(rows) - errors
+    parts = [f"{errors} ERROR" if errors else "", f"{warnings} WARN" if warnings else ""]
+    return f"{len(rows)} more ({', '.join(p for p in parts if p)})"
+
+
+def bar_widths(counts: list[int]) -> list[int]:
+    """Segment widths in % for a stacked bar: every non-zero count gets at least
+    1%, and the widths still add up to exactly 100."""
+    widths = [max(1, w) if count else 0 for count, w in zip(counts, shares(counts))]
+    while sum(widths) > 100:
+        widths[widths.index(max(widths))] -= 1
+    return widths
+
+
 def bar(value: int, total: int, color: str, width: int) -> str:
     """Horizontal bar as a nested table with height attributes (renders in Word engine)."""
     if total <= 0 or value <= 0:
@@ -253,25 +296,29 @@ def _banner(summary: dict) -> str:
     )
 
 
-def _kpis(summary: dict, rules_checked: int) -> str:
+def _kpis(summary: dict, rules_checked: int, orphans: int = 0) -> str:
     total_tests = summary.get("schema_tests_total", 0)
     duration = summary.get("duration_seconds")
     tiles = [
         ("ERROR", summary.get("error", summary.get("fail", 0)), "must fix"),
         ("WARN", summary.get("warn", 0), "review"),
         ("PASS", summary.get("pass", 0), "ok"),
-        ("RULES", rules_checked, "checked"),
-        (
-            "SELF-TESTS",
-            f"{summary.get('schema_tests_pass', 0)}/{total_tests}" if total_tests else "-",
-            f"run in {duration} s" if duration is not None else "",
-        ),
+        ("RULES", rules_checked, f"checked in {duration} s" if duration is not None else "checked"),
     ]
+    if orphans:
+        # validate/<name>/ folders with no rule are WARN rows but not rules:
+        # say so, or ERROR + WARN + PASS would not match RULES.
+        tiles[3] = (*tiles[3][:2], f"{tiles[3][2]}, +{orphans} test folder(s) with no rule")
+    if total_tests:
+        # Only when the validator's own fixtures ran (self-tests: true, a maintainer
+        # check when pinning a new image). Normal runs show four tiles.
+        tiles.append(("SELF-TESTS", f"{summary.get('schema_tests_pass', 0)}/{total_tests}", "passed"))
+    tile_width = (100 - (len(tiles) - 1)) // len(tiles)  # 1% spacer between tiles
     cells = []
     for label, value, caption in tiles:
         strong, soft, _text = _colors(label) if label in STATUS else NEUTRAL
         cells.append(
-            f'<td width="19%" valign="top" bgcolor="{soft}" '
+            f'<td width="{tile_width}%" valign="top" bgcolor="{soft}" '
             f'style="border-top:4px solid {strong};padding:9px 10px;{font(11, strong, bold=True, family=True)}">'
             f"{esc(label)}<br>"
             f'<span style="{font(26, INK, bold=True)};line-height:32px">{esc(value)}</span><br>'
@@ -292,22 +339,24 @@ def _status_bar(summary: dict) -> str:
         ("WARN", summary.get("warn", 0)),
         ("PASS", summary.get("pass", 0)),
     ]
-    total = sum(count for _s, count in parts) or 1
+    counts = [count for _s, count in parts]
+    percents = shares(counts)
     style = 'style="font-size:1px;line-height:1px;mso-line-height-rule:exactly"'
     cells = "".join(
-        f'<td width="{max(1, round(100 * count / total))}%" height="10" bgcolor="{STATUS[status][0]}" {style}>&nbsp;</td>'
-        for status, count in parts
+        f'<td width="{width}%" height="10" bgcolor="{STATUS[status][0]}" {style}>&nbsp;</td>'
+        for (status, count), width in zip(parts, bar_widths(counts))
         if count
     )
     legend = " &nbsp;&nbsp; ".join(
         f'<span style="{font(12, STATUS[status][0], bold=True)}">&#9632; {status}</span> '
-        f'<span style="{font(12, MUTED)}">{count} ({round(100 * count / total)}%)</span>'
-        for status, count in parts
+        f'<span style="{font(12, MUTED)}">{count} ({share_label(count, percent, sum(counts))})</span>'
+        for (status, count), percent in zip(parts, percents)
     )
     return (
         f'<tr><td style="padding:6px 20px 0 20px">'
         f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>{cells}</tr></table>'
-        f"</td></tr><tr><td style=\"padding:6px 20px 0 20px\">{legend}</td></tr>"
+        f"</td></tr><tr><td style=\"padding:6px 20px 0 20px\">{legend}"
+        f'<br><span style="{font(11, MUTED)}">{esc(COUNTED_ONCE)}</span></td></tr>'
     )
 
 
@@ -316,7 +365,11 @@ def _issues_by_type(rows: list[dict], catalog_by_code: dict, rank: dict, wide: b
     for row in rows:
         for code in codes_of(row, catalog_by_code):
             by_code.setdefault(code, []).append(str(row.get("rule_name")))
-    out = [section("Issues by type", "Each code once, with the number of rules that have it.")]
+    out = [section(
+        "Issues by type",
+        "Rules with each code. One rule can have more than one code, "
+        "so these numbers can add up to more than the ERROR / WARN totals above.",
+    )]
     if not by_code:
         return "".join(out) + note_row("No issues found.", STATUS["PASS"][0])
     biggest = max(len(names) for names in by_code.values())
@@ -372,7 +425,7 @@ def _action_rows(rows: list[dict], catalog_by_code: dict, limit: int | None) -> 
     if limit is not None and len(action) > limit:
         out.append(
             note_row(
-                f"&hellip; and {len(action) - limit} more ERROR/WARN rules in the attached "
+                f"&hellip; and {esc(more_rows_note(action[limit:]))} in the attached "
                 "validation-report.html / validation-report.csv."
             )
         )
@@ -397,12 +450,15 @@ def _coverage(rows: list[dict]) -> str:
     total = len(rules) or 1
     out = [section("Test coverage", "How deeply the rules are tested, from the test data provided."), table_open()]
     out.append(header_cells([("Test level", "160"), ("Rules", "55"), ("Share", "150"), ("Checks", "")]))
-    for level in sorted(levels, key=lambda name: order.index(name) if name in order else len(order)):
+    ordered = sorted(levels, key=lambda name: (order.index(name) if name in order else len(order), name))
+    percents = dict(zip(ordered, shares([levels[name] for name in ordered])))
+    for level in ordered:
         color = BLUE if level != "Static" else "#90a4ae"
         share = (
             '<table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>'
             f'<td valign="middle">{bar(levels[level], total, color, 90)}</td>'
-            f'<td valign="middle" style="padding-left:8px;{font(12, MUTED, family=True)}">{round(100 * levels[level] / total)}%</td>'
+            f'<td valign="middle" style="padding-left:8px;{font(12, MUTED, family=True)}">'
+            f"{share_label(levels[level], percents[level], len(rules))}</td>"
             "</tr></table>"
         )
         out.append(
@@ -475,6 +531,20 @@ def _all_rules(rows: list[dict], catalog_by_code: dict) -> str:
         )
     out.append(TABLE_CLOSE)
     return "".join(out)
+
+
+COUNTED_ONCE = (
+    "Each rule counts once, under its worst result: a rule with an ERROR and a WARN counts as ERROR."
+)
+HOW_IT_WORKS = (
+    "It runs offline in the ElastAlert2 image. It never connects to Elasticsearch or OpenSearch "
+    "and never sends an alert."
+)
+SAMPLE_LOGS_NOTE = (
+    "filters using term, terms, match, match_phrase, range, exists, prefix, wildcard, regexp or bool "
+    "are tested on your samples. For query_string, script and other types, every sample is kept, "
+    "so a PASS proves less."
+)
 
 
 def _self_tests(tests: list[dict], title: str) -> str:
@@ -595,13 +665,13 @@ def render_html(
     attachments = (
         ""
         if full
-        else "Attached: validation-report.html (every rule, searchable in a browser), "
-        "validation-report.csv (open in Excel), validation-report.md."
+        else "validation-report.html (every rule, searchable in a browser), "
+        "validation-report.csv (opens in Excel), validation-report.md."
     )
     body = [
         _header(report, variant),
         _banner(summary),
-        _kpis(summary, rules_checked),
+        _kpis(summary, rules_checked, len(rows) - rules_checked),
         _status_bar(summary),
         _issues_by_type(rows, catalog_by_code, rank, full),
         _action_rows(rows, catalog_by_code, None if full else max_rows),
@@ -616,9 +686,17 @@ def render_html(
         body.append(_self_tests(failed, "Failed validator self-tests"))
     body.append(
         f'<tr><td style="padding:22px 20px 18px 20px;border-top:1px solid {LINE};{font(11, MUTED, family=True)}">'
-        "Offline check in the ElastAlert2 image: no Elasticsearch/OpenSearch connection and no alert sent. "
-        "Common filter types (term, terms, match, match_phrase, range, exists, prefix, wildcard, regexp, bool) are simulated on the sample first; query_string, script and other types are not. "
-        f"{esc(footer_note)} {esc(attachments)}</td></tr>"
+        + "<br>".join(
+            f"<b>{esc(label)}</b> {esc(text)}"
+            for label, text in (
+                ("How this check works.", HOW_IT_WORKS),
+                ("Sample logs:", SAMPLE_LOGS_NOTE),
+                ("Load limits:", footer_note),
+                ("Attached:", attachments),
+            )
+            if text
+        )
+        + "</td></tr>"
     )
     return add_dark_classes("".join(
         [
