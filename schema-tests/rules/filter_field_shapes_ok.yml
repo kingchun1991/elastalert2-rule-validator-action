@@ -1,0 +1,17 @@
+# Fields that exist only in the index mapping (level.keyword) or inside an array
+# of objects (items.name), and a must_not that excludes one of the samples.
+name: filter_field_shapes_selftest
+type: any
+index: "shapes-logs-*"
+filter:
+  - bool:
+      must:
+        - term:
+            level.keyword: "ERROR"
+        - term:
+            items.name: "disk"
+      must_not:
+        - term:
+            env.keyword: "test"
+alert:
+  - debug

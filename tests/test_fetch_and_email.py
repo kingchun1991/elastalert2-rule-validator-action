@@ -129,6 +129,52 @@ class FetchArgsTests(unittest.TestCase):
         self.assertIn("invalid fetch method", proc.stderr + proc.stdout)
 
 
+class RedirectTests(unittest.TestCase):
+    """The token stays on the server it was given for."""
+
+    def test_same_server(self):
+        for old, new, same in (
+            ("https://git.example.com/a", "https://git.example.com/b", True),
+            ("https://git.example.com/a", "https://GIT.example.com:443/b", True),
+            ("http://git.example.com/a", "https://git.example.com/a", True),
+            ("https://git.example.com/a", "http://git.example.com/a", False),
+            ("https://git.example.com/a", "https://git.example.com:8443/a", False),
+            ("https://git.example.com/a", "https://sso.example.com/login", False),
+        ):
+            self.assertEqual(f._same_server(old, new), same, (old, new))
+
+    def test_token_is_not_sent_to_another_host(self):
+        import http.server
+        import threading
+
+        seen = {}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen[self.path] = self.headers.get("Authorization")
+                target = {
+                    "/other": f"http://localhost:{self.server.server_port}/on-other",
+                    "/same": f"http://127.0.0.1:{self.server.server_port}/on-same",
+                }.get(self.path)
+                self.send_response(302 if target else 200)
+                if target:
+                    self.send_header("Location", target)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            for path in ("/other", "/same"):
+                status, _headers, _body = f.http_request(
+                    f"http://127.0.0.1:{server.server_port}{path}", {"Authorization": "Basic dummy"}, f.build_ssl_context()
+                )
+                self.assertEqual(status, 200)
+            server.shutdown()
+        self.assertEqual(seen, {"/other": "Basic dummy", "/on-other": None, "/same": "Basic dummy", "/on-same": "Basic dummy"})
+
+
 class EmailTests(unittest.TestCase):
     def test_no_report_is_never_passed(self):
         with mock.patch.dict(os.environ, {"CI_JOB_STATUS": "failed", "CI_COMMIT_TAG": "i0.0.7"}):

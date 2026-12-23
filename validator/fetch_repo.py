@@ -275,6 +275,27 @@ def force_rmtree(path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _same_server(old_url: str, new_url: str) -> bool:
+    """Same scheme, host and port (or the usual http -> https upgrade of one host)."""
+
+    def server(url: str) -> tuple:
+        parts = urllib.parse.urlsplit(url)
+        return parts.scheme, (parts.hostname or "").lower(), parts.port or {"http": 80, "https": 443}.get(parts.scheme)
+
+    old, new = server(old_url), server(new_url)
+    return old == new or (old[1] == new[1] and (old[0], old[2], new[0], new[2]) == ("http", 80, "https", 443))
+
+
+class _KeepTokenOnServer(urllib.request.HTTPRedirectHandler):
+    """urllib repeats every header after a redirect: drop the token for another server."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and not _same_server(req.full_url, new.full_url):
+            new.remove_header("Authorization")
+        return new
+
+
 def http_request(
     url: str,
     headers: dict[str, str],
@@ -283,8 +304,9 @@ def http_request(
     timeout: int = 180,
 ) -> tuple[int, object, bytes]:
     request = urllib.request.Request(url, data=data, headers=headers)
+    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=context), _KeepTokenOnServer())
     try:
-        with urllib.request.urlopen(request, timeout=timeout, context=context) as response:
+        with opener.open(request, timeout=timeout) as response:
             return getattr(response, "status", 200), response.headers, response.read()
     except urllib.error.HTTPError as exc:
         body = b""

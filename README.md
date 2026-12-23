@@ -53,7 +53,7 @@ jobs:
 ```
 
 The reusable workflow of a release runs the action of the same release, so
-`validate.yml@v1.0.2` runs action `v1.0.2`.
+`validate.yml@v1.0.3` runs action `v1.0.3`.
 
 ## What gets checked
 
@@ -71,8 +71,10 @@ Highlights:
   custom module that tries to connect gets a `RUN_ERROR` that says so.
 * **Filters are simulated on the samples.** `term`, `terms`, `match`,
   `match_phrase`, `range`, `exists`, `prefix`, `wildcard`, `regexp` and `bool`
-  are evaluated first, so a typo in a field name gives 0 alerts. ElastAlert's
-  own offline mode ignores filters.
+  are evaluated first, so a typo in a field name gives 0 alerts and `must_not`
+  excludes. ElastAlert's own offline mode ignores filters. The simulation and
+  the `query_string` syntax check are tested against recorded answers of
+  OpenSearch 2.19.1 and Elasticsearch 8.19.26.
 * **High load is an ERROR:** leading wildcards, `.*` regexps, `script` and join
   queries, rules without a filter, `index: "*"`, too-short `run_every`, a large
   `buffer_time` or `max_query_size`.
@@ -201,9 +203,12 @@ It uses the same image with networking off. Set `ELASTALERT2_IMAGE`,
 ## Limits
 
 * **Filter simulation is conservative.** A document is removed only when the
-  filter certainly excludes it. `query_string`, `script` and similar queries
-  are not simulated. Mappings are unknown offline, so `term` on a `text` field
-  is not flagged.
+  filter excludes it with every usual index mapping. `query_string`, `script`
+  and similar queries are not simulated: their documents are kept, and a
+  mismatch says how many were kept for that reason.
+* **Index mappings are unknown offline.** A value equal to the filter value
+  counts as a match, as on a `keyword` field, so `term` on a `text` field is
+  not flagged. `x.keyword` and `x.raw` are read as the exact text of `x`.
 * **Aggregation rule types** (`metric_aggregation`, `spike_aggregation`,
   `percentage_match`, and custom rule types with an aggregation query) ask the
   cluster to compute the aggregation. `elastalert-test-rule` cannot do that from
@@ -218,7 +223,7 @@ It uses the same image with networking off. Set `ELASTALERT2_IMAGE`,
 ## Versioning
 
 Use `@v1`, which follows the latest 1.x release, or pin an exact tag such as
-`@v1.0.2`. Release tags (`vX.Y.Z`) are never moved; only the major tag (`v1`)
+`@v1.0.3`. Release tags (`vX.Y.Z`) are never moved; only the major tag (`v1`)
 moves to the latest release. For the strongest guarantee, pin the full commit
 SHA of a release, as GitHub recommends for third-party actions.
 

@@ -1,0 +1,11 @@
+# Texts Elasticsearch refuses although every bracket and quote is balanced.
+name: filter_query_string_operator_selftest
+type: any
+index: "operator-logs-*"
+filter:
+  - query_string:
+      query: "level:ERROR AND"
+  - query_string:
+      query: "time:12:30"
+alert:
+  - debug

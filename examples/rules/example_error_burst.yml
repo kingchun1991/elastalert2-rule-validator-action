@@ -9,8 +9,8 @@ num_events: 3
 timeframe:
   minutes: 1
 
-# Note: the offline test does not apply this filter to the sample documents;
-# it tests the frequency logic (3 events / 1 minute) and the alert output.
+# The validator applies this filter to the sample documents first (ElastAlert's
+# own offline test ignores it), so a wrong field name gives 0 alerts.
 filter:
   - term:
       level: "ERROR"

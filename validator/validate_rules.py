@@ -14,9 +14,9 @@ Repository layout expected:
   validate/<rulename>/sample/<file>.json   (sample documents, the mock data)
   validate/<rulename>/expect/<file>.json   (expected output for that sample)
 
-The report Rule Name column uses the top-level `name:` field from the rule YAML
-(falling back to the filename stem when it is missing), so versioned rule names
-are shown as configured. Test data is still looked up under the filename stem.
+The report Rule Name column uses the rule's `name:` (also from an `import:`
+file; the filename stem when it is missing), so versioned rule names are shown
+as configured. Test data is still looked up under the filename stem.
 
 Per rule:
   1. Preflight checks (rule file merged with its `import:` files, as ElastAlert
@@ -24,7 +24,7 @@ Per rule:
      characters in the rule name, query-type-aware filter checks, and dotted
      custom alerters resolved against the overlaid production filters.
   2. Schema check: `elastalert-test-rule --schema-only <rule>`. ElastAlert
-     requires `type`, `index` and `alert`, so a missing `alert:` key FAILs.
+     requires `type`, `index` and `alert`, so a missing `alert:` key is an ERROR.
   3. Load check: loads the rule type and enhancements and resolves every
      alerter class and its required options, WITHOUT creating the alerter.
      Steps 2 and 4 never load alerters, so without this a rule such as
@@ -36,8 +36,9 @@ Per rule:
      the common query types (term, terms, match, match_phrase, range, exists,
      prefix, wildcard, regexp, bool) first and removes the documents
      Elasticsearch would certainly not return - so a wrong field name or value
-     gives 0 alerts. Uncertain cases and other query types (query_string,
-     script, ...) keep the document.
+     gives 0 alerts, and `must_not` excludes. Uncertain cases and other query
+     types (query_string, script, ...) keep the document. The simulation is
+     compared with recorded OpenSearch and Elasticsearch answers in tests/.
   5. Compare against expected output when an expect/ file exists. Fields that
      change on every run (@timestamp, time_taken, silence `until`,
      `alert_time`) are ignored.
@@ -90,7 +91,9 @@ Multiple sample files:
 
 Exit code: 1 if any rule has an ERROR or any schema self-test fails; 2 if
 nothing could be checked (rules directory missing or empty, or an invalid
-VALIDATE_* setting); 0 otherwise. WARN rules do not fail the job. The JSON
+VALIDATE_* setting); 0 otherwise. WARN rules do not fail the job. An unexpected
+error on one rule is that rule's ERROR (RULE_NOT_CHECKED); the other rules are
+still reported. The JSON
 summary field `deploy_allowed` is true when there is no ERROR: the validator
 deploys nothing, so use it to gate your own deploy job.
 
@@ -103,6 +106,7 @@ from __future__ import annotations
 import argparse
 import ast
 import importlib.util
+import ipaddress
 import json
 import os
 import re
@@ -111,7 +115,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 TEST_RULE_DEFAULT = "elastalert-test-rule"
@@ -122,8 +126,8 @@ DEBUG = os.environ.get("VALIDATE_DEBUG", "").strip().lower() in ("1", "true", "y
 # Prepended to every Python program the validator runs with ElastAlert
 # (elastalert-test-rule and the load checks). The job may have network access
 # (GitLab runners do) and a rule or config.yaml may name a production cluster:
-#   * socket connections (except Unix sockets) and lookups of other host names
-#     fail, so no query and no alert can leave the process;
+#   * socket connections, datagrams (except Unix sockets) and lookups of other
+#     host names fail, so no query and no alert can leave the process;
 #   * NewTermsRule would query the cluster for 30 days of terms when the rule
 #     loads; offline it starts with no history instead.
 OFFLINE_GUARD = r'''
@@ -141,6 +145,15 @@ def _v_guard_connect_ex(self, address):
     raise OSError(_V_MSG)
 _vsock.socket.connect = _v_guard_connect
 _vsock.socket.connect_ex = _v_guard_connect_ex
+def _v_guard_send(real):  # datagrams (UDP) need no connect
+    def send(self, *args, **kwargs):
+        if self.family == getattr(_vsock, "AF_UNIX", object()):
+            return real(self, *args, **kwargs)
+        raise OSError(_V_MSG)
+    return send
+for _v_name in ("sendto", "sendmsg"):
+    if hasattr(_vsock.socket, _v_name):
+        setattr(_vsock.socket, _v_name, _v_guard_send(getattr(_vsock.socket, _v_name)))
 _v_getaddrinfo = _vsock.getaddrinfo
 def _v_guard_getaddrinfo(host, *args, **kwargs):
     name = host.decode() if isinstance(host, bytes) else host
@@ -269,8 +282,8 @@ ERROR_CATALOG = [
         "code": "FILTER_QUERY_SYNTAX",
         "message": "Filter query syntax error",
         "status": "ERROR",
-        "meaning": "A `query_string` filter has an unbalanced quote, parenthesis or range bracket, or an unescaped `/` that opens a regular expression that never closes. Elasticsearch rejects the query, so the rule errors on every run.",
-        "fix": "Balance the quotes/brackets, escape reserved characters with `\\` (for example `\\/var\\/log`), or put literal text in double quotes.",
+        "meaning": "A `query_string` filter is not valid Lucene syntax: an unbalanced quote, parenthesis or range bracket, an unescaped `/` that opens a regular expression that never closes, an unescaped `:` inside a value, or `AND`/`OR`/`NOT` with nothing next to it. Elasticsearch/OpenSearch reject the query, so the rule errors on every run.",
+        "fix": "Balance the quotes/brackets, escape reserved characters with `\\` (for example `\\/var\\/log`, `12\\:30`), or put literal text in double quotes.",
     },
     {
         "code": "FILTER_EXPENSIVE_QUERY",
@@ -283,7 +296,7 @@ ERROR_CATALOG = [
         "code": "RULE_NO_FILTER",
         "message": "No filter (fetches every document)",
         "status": "ERROR",
-        "meaning": "The rule has no `filter:` and fetches documents, so every document of the index pattern is downloaded on every run - high load on the cluster and on ElastAlert.",
+        "meaning": "The rule has no `filter:` (nor a `blacklist`, which ElastAlert turns into a filter) and fetches documents, so every document of the index pattern is downloaded on every run - high load on the cluster and on ElastAlert.",
         "fix": "Add a filter; for volume rules use `use_count_query: true` or `use_terms_query: true`, or an aggregation rule type.",
     },
     {
@@ -341,6 +354,13 @@ ERROR_CATALOG = [
         "status": "ERROR",
         "meaning": "ElastAlert could not load the rule type or enhancements, could not import an alerter, or an alerter is missing required options, so production ElastAlert would not load the rule. Neither `--schema-only` nor a sample run in debug mode loads alerters, so this is checked separately, without creating the alerter or sending anything.",
         "fix": "Add the missing option(s) or fix the module path shown in Actual Output. Options defined only in the production `config.yaml` count if that file is passed with --config (input config-file).",
+    },
+    {
+        "code": "RULE_NOT_CHECKED",
+        "message": "Rule could not be checked",
+        "status": "ERROR",
+        "meaning": "The validator hit an unexpected error on this rule or its test data, so the rule was not (completely) checked. The other rules are not affected.",
+        "fix": "Look at the detail and check the rule and its samples for unusual YAML or JSON. If they are right, report it as a validator bug.",
     },
     {
         "code": "ALERT_MISSING",
@@ -444,7 +464,7 @@ ERROR_CATALOG = [
         "code": "RULE_DUPLICATE_LOGIC",
         "message": "Same logic as another rule",
         "status": "WARN",
-        "meaning": "Another rule has the same index, type, filter and thresholds: the cluster is queried twice and the same event raises two alerts.",
+        "meaning": "Another enabled rule has the same cluster, index, type, filter and thresholds: the cluster is queried twice and the same event raises two alerts.",
         "fix": "Merge them into one rule with both alerters, or change the logic if they should differ.",
     },
     {
@@ -528,7 +548,7 @@ def run_cmd(args: list[str], cwd: Path, timeout: int, env_overrides: dict | None
     pythonpath = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{cwd}{os.pathsep}{pythonpath}" if pythonpath else str(cwd)
     env["PYTHONUTF8"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONIOENCODING"] = "utf-8:backslashreplace"  # half an emoji in a sample must not stop a run
     log_debug(f"cwd={cwd}")
     log_debug("running: " + " ".join(args))
     started = time.time()
@@ -708,12 +728,50 @@ def resolve_custom_filters_dir(repo_root: Path, override: str | None) -> Path | 
     return None
 
 
+def _module_statements(body):
+    """Module-level statements, also those inside if / try / with blocks."""
+    for node in body:
+        yield node
+        if isinstance(node, (ast.If, ast.Try, ast.With)):
+            for part in ("body", "orelse", "finalbody"):
+                yield from _module_statements(getattr(node, part, []))
+            for handler in getattr(node, "handlers", []):
+                yield from _module_statements(handler.body)
+
+
+def _add_reexported_alerters(alerters: list[dict], modules: list[tuple[str, bool, ast.Module]]) -> None:
+    """Alerters another module of the package imports, e.g. in `__init__.py`:
+    `from .file_log import FileLogAlerter` makes `custom_filters.FileLogAlerter` valid."""
+    known = {f"{a['module']}.{name}": a for a in alerters for name in a["classes"]}
+    for _round in range(3):  # re-exports of re-exports
+        for module, is_package, tree in modules:
+            for node in _module_statements(tree.body):
+                if not isinstance(node, ast.ImportFrom):
+                    continue
+                source = node.module or ""
+                if node.level:
+                    parts = module.split(".")
+                    parts = parts[: len(parts) - node.level + is_package]
+                    source = ".".join([*parts, source] if source else parts)
+                for alias in node.names:
+                    if alias.name == "*":
+                        pairs = [(full, full.rpartition(".")[2]) for full in known if full.rpartition(".")[0] == source]
+                    else:
+                        pairs = [(f"{source}.{alias.name}", alias.asname or alias.name)]
+                    for original, name in pairs:
+                        if original in known and f"{module}.{name}" not in known:
+                            entry = {**known[original], "module": module, "classes": [name]}
+                            known[f"{module}.{name}"] = entry
+                            alerters.append(entry)
+
+
 def discover_custom_alerters(filters_dir: Path) -> list[dict]:
     """Inspect a custom alerter package (for example custom_filters/) dynamically.
 
     Uses ast parsing only (stdlib) to find alerter classes and the default
     log path/dir environment variable names declared by each production filter.
     """
+    modules: list[tuple[str, bool, ast.Module]] = []
     alerters: list[dict] = []
     if filters_dir is None or not filters_dir.is_dir():
         return alerters
@@ -729,16 +787,12 @@ def discover_custom_alerters(filters_dir: Path) -> list[dict]:
             log_debug(f"skipping custom filter {py_file}: {exc}")
             continue
 
-        classes: list[str] = []
-        for node in tree.body:
-            if not isinstance(node, ast.ClassDef):
-                continue
-            bases = [_ast_name(base) for base in node.bases]
-            base_leaf = [base.rsplit(".", 1)[-1] for base in bases]
-            if node.name.endswith("Alerter") or any(b.endswith("Alerter") for b in base_leaf):
-                classes.append(node.name)
-        if not classes:
-            continue
+        rel_parts = list(py_file.relative_to(filters_dir).with_suffix("").parts)
+        is_package = rel_parts[-1] == "__init__"
+        if is_package:
+            rel_parts = rel_parts[:-1]
+        module = ".".join([package, *rel_parts])
+        modules.append((module, is_package, tree))
 
         constants: dict[str, str] = {}
         for node in tree.body:
@@ -759,13 +813,21 @@ def discover_custom_alerters(filters_dir: Path) -> list[dict]:
 
         path_name, path_value = _pick_env_constant(constants, "PATH")
         dir_name, dir_value = _pick_env_constant(constants, "DIR")
-        rel_parts = list(py_file.relative_to(filters_dir).with_suffix("").parts)
-        if rel_parts and rel_parts[-1] == "__init__":
-            rel_parts = rel_parts[:-1]
-        module = ".".join([package, *rel_parts])
+        classes: list[str] = []
+        for node in _module_statements(tree.body):
+            if not isinstance(node, ast.ClassDef):
+                continue
+            bases = [_ast_name(base).rsplit(".", 1)[-1] for base in node.bases]
+            # In a module with a log path constant every class may be the alerter,
+            # whatever it and its base are called.
+            if path_value or dir_value or node.name.endswith("Alerter") or any(b.endswith("Alerter") for b in bases):
+                classes.append(node.name)
+        if not classes:
+            continue
         alerters.append(
             {
                 "module": module,
+                "root": str(filters_dir.parent),
                 "file": py_file.relative_to(filters_dir).as_posix(),
                 "classes": classes,
                 "log_path_env_name": path_name,
@@ -778,111 +840,91 @@ def discover_custom_alerters(filters_dir: Path) -> list[dict]:
             f"discovered custom alerter module {module} classes={classes} "
             f"path_env={path_value or '-'} dir_env={dir_value or '-'}"
         )
+    _add_reexported_alerters(alerters, modules)
     return alerters
 
 
-def extract_alert_block(rule_text: str) -> str:
-    lines = (rule_text or "").splitlines()
-    start = None
-    for idx, line in enumerate(lines):
-        if re.match(r"^alert\s*:", line):
-            start = idx
-            break
-    if start is None:
-        return ""
-    block = [lines[start]]
-    for line in lines[start + 1 :]:
-        if not line.strip() or line.lstrip().startswith("#"):
-            block.append(line)
-            continue
-        # Indented lines belong to the block, and so do column-0 "- item" lines:
-        # YAML allows an indentless sequence under a key ("alert:\n- email"),
-        # which is the style used in the ElastAlert documentation.
-        if not line[0].isspace() and not re.match(r"-(\s|$)", line):
-            break
-        block.append(line)
-    return "\n".join(block)
+def alert_entries(alerts) -> list[tuple[str, dict, object]]:
+    """(alerter name, options, entry) for each entry of a rule's `alert:`."""
+    found = []
+    for entry in _as_list(alerts):
+        if isinstance(entry, str):
+            found.append((entry, {}, entry))
+        elif isinstance(entry, dict) and entry:
+            name, options = next(iter(entry.items()))
+            found.append((str(name), options if isinstance(options, dict) else {}, entry))
+    return found
 
 
-def select_custom_alerters(rule_text: str, custom_alerters: list[dict]) -> list[dict]:
-    """Return the discovered custom alerters referenced in the rule's alert block.
+def select_custom_alerters(alerts, custom_alerters: list[dict]) -> list[dict]:
+    """The discovered custom alerters that a rule's `alert:` value names.
 
-    A reference with a module path must match the full `module.Class`, so two
-    modules that define the same class name are not confused. A bare class
-    name (no module path) still matches.
+    ElastAlert imports a custom alerter by its full `module.Class`, so two
+    modules that define the same class name are not confused.
     """
-    alert_block = extract_alert_block(rule_text)
-    if not alert_block.strip():
-        return []
+    names = [name for name, _options, _entry in alert_entries(alerts)]
     selected: list[dict] = []
     for alerter in custom_alerters:
-        module = alerter.get("module", "")
-        matched_class = ""
         for class_name in alerter.get("classes", []):
-            full_name = f"{module}.{class_name}" if module else class_name
-            for candidate in (full_name, class_name):
-                if re.search(rf"(?<![\w.]){re.escape(candidate)}(?![\w])", alert_block):
-                    matched_class = class_name
-                    break
-            if matched_class:
+            if f"{alerter.get('module', '')}.{class_name}" in names:
+                selected.append({**alerter, "matched_class": class_name})
                 break
-        if matched_class:
-            selected.append({**alerter, "matched_class": matched_class})
     return selected
 
 
 ALERT_ONLY_PREFIX = ".ci-alert-only-"
 
 
-def write_alert_only_rule(rule: Path, log_alerters: list[dict]) -> tuple[Path | None, str]:
-    """Copy the rule keeping only the captured file-log alerters in `alert:`.
+def write_rule_copy(rule: Path, log_alerters: list[dict] | None) -> tuple[Path | None, str]:
+    """A temporary copy of the rule to run instead of the original.
 
-    `elastalert-test-rule --alert` runs every alerter of the rule. The copy
-    guarantees that email/Slack/HTTP/... alerters never fire from CI: only the
-    production file-log alerter runs, and its log path points to a temporary
-    directory. The copy is written next to the original (so relative
-    `import:` paths keep working) and deleted after the run.
+    With log_alerters, `alert:` keeps only these file-log alerters:
+    `elastalert-test-rule --alert` runs every alerter of the rule, so the copy
+    guarantees that email/Slack/HTTP/... alerters never fire from CI, and the
+    log path points to a temporary directory. The copy is always enabled:
+    ElastAlert cannot test a rule with `is_enabled: false`. It is written next
+    to the original (so relative `import:` paths keep working) and deleted
+    after the run.
     """
     try:
         import yaml
     except Exception as exc:  # noqa: BLE001
-        return None, f"PyYAML unavailable, cannot isolate the file-log alerter: {exc}"
+        return None, f"PyYAML unavailable, cannot copy the rule: {exc}"
     try:
         # Raw text: ElastAlert expands ${ENV} itself when it reads the copy.
         data = yaml.load(read_text(rule), Loader=yaml.FullLoader)
+        merged = load_rule_with_imports(rule, yaml, expand=False)
     except Exception as exc:  # noqa: BLE001
-        return None, f"cannot parse rule to isolate the file-log alerter: {exc}"
-    if not isinstance(data, dict):
+        return None, f"cannot parse rule to copy it: {exc}"
+    if not isinstance(data, dict) or not isinstance(merged, dict):
         return None, "rule is not a mapping"
-    allowed = {f"{a.get('module')}.{a.get('matched_class')}" for a in log_alerters}
-    alerts = data.get("alert")
-    entries = alerts if isinstance(alerts, list) else [alerts]
-    kept = []
-    for entry in entries:
-        if isinstance(entry, str):
-            name = entry
-        elif isinstance(entry, dict) and entry:
-            name = next(iter(entry))
-        else:
-            continue
-        if name in allowed:
-            kept.append(entry)
-    if not kept:
-        return None, (
-            "no alert entry names the file-log alerter by its full module path "
-            f"(expected one of: {', '.join(sorted(allowed))})"
-        )
-    data["alert"] = kept
-    copy_path = rule.with_name(f"{ALERT_ONLY_PREFIX}{rule.stem}-{os.getpid()}{rule.suffix}")
+    if log_alerters is not None:
+        allowed = {f"{a.get('module')}.{a.get('matched_class')}" for a in log_alerters}
+        kept = [entry for name, _options, entry in alert_entries(merged.get("alert")) if name in allowed]
+        if not kept:
+            return None, (
+                "no alert entry names the file-log alerter by its full module path "
+                f"(expected one of: {', '.join(sorted(allowed))})"
+            )
+        data["alert"] = kept
+    if is_disabled(merged):
+        data["is_enabled"] = True
+    if not merged.get("name"):
+        data["name"] = str(rule.with_suffix(""))  # ElastAlert's default name is the rule's path
+    kind = "alert" if log_alerters is not None else "debug"
+    copy_path = rule.with_name(f"{ALERT_ONLY_PREFIX}{kind}-{rule.stem}-{os.getpid()}{rule.suffix}")
     try:
         text = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
     except yaml.YAMLError:
         text = yaml.dump(data, sort_keys=False, allow_unicode=True)
-    copy_path.write_text(text, encoding="utf-8")
+    try:
+        copy_path.write_text(text, encoding="utf-8")
+    except OSError as exc:
+        return None, f"cannot write a temporary copy next to the rule ({exc.strerror}): the rules folder must be writable"
     return copy_path, ""
 
 
-def build_capture_env(selected_alerters: list[dict], rule_text: str, tmp_root: Path):
+def build_capture_env(selected_alerters: list[dict], alerts, tmp_root: Path):
     env: dict[str, str] = {}
     path_map: dict[str, Path] = {}
     dir_map: dict[str, Path] = {}
@@ -908,14 +950,15 @@ def build_capture_env(selected_alerters: list[dict], rule_text: str, tmp_root: P
         if alerter.get("log_dir_env"):
             register_dir(alerter["log_dir_env"], tmp_root / f"alerter_{idx}_{safe_name}_dir")
 
-    for idx, line in enumerate(extract_alert_block(rule_text).splitlines()):
-        match = re.match(r"\s*[A-Za-z0-9_]*log_path_env\s*:\s*['\"]?([^'\"#\s]+)", line, re.I)
-        if match:
-            register_path(match.group(1).strip(), tmp_root / f"rule_env_{idx}.log")
-            continue
-        match = re.match(r"\s*[A-Za-z0-9_]*log_dir_env\s*:\s*['\"]?([^'\"#\s]+)", line, re.I)
-        if match:
-            register_dir(match.group(1).strip(), tmp_root / f"rule_env_dir_{idx}")
+    # Options of an alerter that name the environment variable themselves.
+    for idx, (_name, options, _entry) in enumerate(alert_entries(alerts)):
+        for option, value in options.items():
+            if not isinstance(value, str) or not value.strip():
+                continue
+            if str(option).lower().endswith("log_path_env"):
+                register_path(value.strip(), tmp_root / f"rule_env_{idx}.log")
+            elif str(option).lower().endswith("log_dir_env"):
+                register_dir(value.strip(), tmp_root / f"rule_env_dir_{idx}")
 
     return env, list(path_map.values()), list(dir_map.values())
 
@@ -1120,35 +1163,51 @@ def pair_expectations(samples: list[Path], expects: list[Path]):
     return pairing, leftovers
 
 
-def rule_timestamp_field(rule_text: str) -> str:
-    match = re.search(r"^timestamp_field\s*:\s*['\"]?([^'\"#\s]+)", rule_text or "", re.M)
-    return match.group(1) if match else "@timestamp"
+def config_defaults(config_path: Path | None) -> dict:
+    """config.yaml as ElastAlert reads it: every setting is a default for each rule."""
+    try:
+        import yaml
+
+        data = yaml.load(os.path.expandvars(read_text(config_path)), Loader=yaml.FullLoader)
+    except Exception:  # noqa: BLE001 - a broken config is reported by the schema check
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 # --- Filter simulation on sample documents ----------------------------------
 # ElastAlert's offline mode returns every sample document whatever the filter
 # says. The validator removes the documents Elasticsearch/OpenSearch would
 # certainly not return, for the common query types, before ElastAlert runs.
-# Three-valued logic: a document is removed only when the filter CERTAINLY does
-# not match it (field missing, value clearly different). Anything uncertain
-# (unknown mapping, analyzers, unsupported query types such as query_string or
-# script) keeps the document, so a correct rule is never failed by the
-# simulation itself.
+#
+# The index mapping is not known here, so each value is judged under every
+# mapping a field of that kind usually has (keyword, standard-analyzed text,
+# number, boolean, date, ip):
+#   NO_MATCH  no such mapping returns the document (field missing, value
+#             clearly different): the document is removed;
+#   MATCH     the usual mapping returns it;
+#   UNKNOWN   it depends on the mapping, or the query type is not simulated
+#             (query_string, script, ...): the document is kept.
+# tests/ holds cases compared with real OpenSearch and Elasticsearch answers.
 MATCH, NO_MATCH, UNKNOWN = "match", "no", "unknown"
 SIMULATED_FIELD_QUERIES = {
-    # query type -> key of the value when the body is {field: {...}}
-    "term": "value",
-    "match": "query",
-    "match_phrase": "query",
-    "match_phrase_prefix": "query",
-    "prefix": "value",
-    "wildcard": "wildcard",
-    "regexp": "value",
-    "range": "",
+    # query type -> keys of the value when the body is {field: {...}}
+    "term": ("value",),
+    "match": ("query",),
+    "match_phrase": ("query",),
+    "match_phrase_prefix": ("query",),
+    "prefix": ("value", "prefix"),
+    "wildcard": ("value", "wildcard"),
+    "regexp": ("value",),
+    "range": (),
 }
+# Sub-fields that keep the text as written. They exist only in the index
+# mapping (dynamic mapping adds `.keyword`), never in a document.
+KEYWORD_SUFFIXES = ("keyword", "raw")
+KEYWORD_IGNORE_ABOVE = 256  # dynamic mapping does not index longer text in `.keyword`
 
 
 def _field_value(doc: dict, field: str):
+    """(found, value) as ElastAlert's alert text looks a field up."""
     if field in doc:
         return True, doc[field]
     node = doc
@@ -1164,62 +1223,323 @@ def _as_list(value) -> list:
     return value if isinstance(value, list) else [value]
 
 
-def _tokens(text) -> list[str]:
-    return re.findall(r"\w+", str(text).lower())
+def _collect_values(node, path: str, out: list) -> bool:
+    """Add the values at a dotted path to `out`, the way Elasticsearch flattens
+    a document (arrays of objects, dots inside key names). True if the path exists."""
+    if isinstance(node, list):
+        return any([_collect_values(item, path, out) for item in node])
+    if not isinstance(node, dict):
+        return False
+    found = False
+    for key, value in node.items():
+        key = str(key)
+        if key == path:
+            found = True
+            stack = [value]
+            while stack:
+                item = stack.pop(0)
+                if isinstance(item, list):
+                    stack = item + stack
+                else:
+                    out.append(item)
+        elif path.startswith(key + "."):
+            found = _collect_values(value, path[len(key) + 1 :], out) or found
+        elif key.startswith(path + "."):
+            found = True  # {"host.name": ...} also has the object `host`
+            out.append({key[len(path) + 1 :]: value})
+    return found
 
 
-def _term_result(doc_value, wanted) -> str:
-    for value in _as_list(doc_value):
-        if value == wanted or str(value) == str(wanted):
-            return MATCH
-        if isinstance(value, str) and isinstance(wanted, str):
-            # keyword (exact), case differences and analyzed text tokens all
-            # count as a possible match: only a clearly different value is NO.
-            if value.lower() == wanted.lower() or wanted.lower() in _tokens(value):
-                return MATCH
-    return NO_MATCH
+def lookup_field(doc: dict, field: str) -> tuple[list, str]:
+    """(non-null values, kind of field) for a field named in a query.
+
+    kind: "field", "keyword" (`x.keyword`, `x.raw`), "other" (another
+    sub-field of a value, e.g. `x.english`), "meta" (`_index`) or "missing".
+    """
+    values: list = []
+    parent, _dot, suffix = field.rpartition(".")
+    if _collect_values(doc, field, values):
+        kind = "keyword" if parent and suffix in KEYWORD_SUFFIXES else "field"
+    elif field.startswith("_"):
+        return [], "meta"
+    elif parent and _collect_values(doc, parent, values) and not all(isinstance(v, dict) for v in values):
+        values = [v for v in values if not isinstance(v, dict)]
+        kind = "keyword" if suffix in KEYWORD_SUFFIXES else "other"
+    else:
+        return [], "missing"
+    return [v for v in values if v is not None], kind
 
 
-def _text_query_result(doc_value, query: str, mode: str, operator: str = "or") -> str:
-    wanted = _tokens(query)
-    if not wanted:
-        return UNKNOWN
-    for value in _as_list(doc_value):
-        have = _tokens(value)
-        if mode in ("phrase", "phrase_prefix"):
-            size = len(wanted)
-            for start in range(len(have) - size + 1):
-                window = have[start : start + size]
-                last_ok = window[-1] == wanted[-1] or (
-                    mode == "phrase_prefix" and window[-1].startswith(wanted[-1])
-                )
-                if window[:-1] == wanted[:-1] and last_ok:
-                    return MATCH
-        elif operator == "and":
-            if all(token in have for token in wanted):
-                return MATCH
-        elif any(token in have for token in wanted):
-            return MATCH
-    return NO_MATCH
+def _has_value(node) -> bool:
+    if isinstance(node, dict):
+        return any(_has_value(v) for v in node.values())
+    if isinstance(node, list):
+        return any(_has_value(v) for v in node)
+    return node is not None
 
 
-def _wildcard_regex(pattern: str) -> "re.Pattern[str]":
-    parts = [".*" if ch == "*" else "." if ch == "?" else re.escape(ch) for ch in pattern]
-    return re.compile("".join(parts), re.IGNORECASE | re.DOTALL)
+def _text(value) -> str:
+    """A scalar as Elasticsearch reads it from JSON (true, not Python's True)."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
 
 
-def _compare(value, bound, op: str):
+NUMBER_RE = re.compile(r"[+-]?\d+(\.\d+)?([eE][+-]?\d+)?", re.ASCII)
+
+
+def _number(value) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value) if abs(value) < 1e300 else None
+    return float(value) if isinstance(value, str) and NUMBER_RE.fullmatch(value) else None
+
+
+def _ip(value):
     try:
-        left, right = float(value), float(bound)
-    except (TypeError, ValueError):
+        return ipaddress.ip_address(_text(value))
+    except ValueError:
+        return None
+
+
+DATE_RE = re.compile(
+    r"(\d{4}-\d\d-\d\d(?:[T ]\d\d(?::\d\d(?::\d\d)?)?)?)(?:[.,](\d+))?(Z|[+-]\d\d:?\d\d)?"
+)
+DATE_LIKE_RE = re.compile(r"\d{4}[-/]\d\d[-/]\d\d")
+# Length of an ISO date without its zone -> what a missing part stands for when
+# Elasticsearch rounds up (`gt` and `lte`).
+DATE_ROUND_UP = {10: timedelta(days=1), 13: timedelta(hours=1), 16: timedelta(minutes=1), 19: timedelta(seconds=1)}
+
+
+def _date(value, round_up: bool = False) -> datetime | None:
+    match = DATE_RE.fullmatch(_text(value))
+    if not match:
+        return None
+    text, fraction, zone = match.groups()
+    if zone and zone != "Z" and ":" not in zone:
+        zone = f"{zone[:3]}:{zone[3:]}"
+    full = text.replace(" ", "T") + "T00:00:00"[len(text) - 10 :]
+    try:
+        stamp = datetime.fromisoformat(full + ("+00:00" if zone in (None, "Z") else zone))
+    except ValueError:
+        return None
+    if fraction:
+        return stamp + timedelta(microseconds=int(fraction[:6].ljust(6, "0")))
+    return stamp + DATE_ROUND_UP[len(text)] - timedelta(microseconds=1) if round_up else stamp
+
+
+CJK = "\u3040-\u309f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0003ffff"
+KATAKANA = "\u30a0-\u30ff\u31f0-\u31ff\uff66-\uff9f"
+EMOJI = "\u203c\u2049\u2600-\u27bf\U0001f000-\U0001faff"
+_WORD, _LETTER = rf"[^\W{CJK}{KATAKANA}]", rf"[^\W\d_{CJK}{KATAKANA}]"
+# The standard analyzer: one token per Chinese/Japanese character or emoji;
+# `.` between letters and `.` `,` between digits stay inside a word
+# (example.com, 10.0.0.1).
+STANDARD_TOKEN_RE = re.compile(
+    rf"[{CJK}{EMOJI}]|[{KATAKANA}]+|(?:{_WORD}|(?<={_LETTER})['.:\u00b7\u2019](?={_LETTER})|(?<=\d)['.,;\u2019](?=\d))+"
+)
+SIMPLE_TOKEN_RE = re.compile(rf"[{CJK}]|[{KATAKANA}]+|{_WORD}+")
+# Thai, Lao, Myanmar and Khmer are split with a dictionary: not simulated.
+DICTIONARY_SCRIPT_RE = re.compile("[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff]")
+
+
+def _tokens(text, pattern: "re.Pattern[str]" = SIMPLE_TOKEN_RE) -> list[str]:
+    return [token for token in pattern.findall(_text(text).lower()) if token.strip("_")]
+
+
+def _all_tokens(text) -> set:
+    return set(_tokens(text)) | set(_tokens(text, STANDARD_TOKEN_RE))
+
+
+def _keyword_result(value, matches: bool) -> str:
+    """A `.keyword` sub-field: the exact text. Dynamic mapping has it for text up to
+    256 characters, not for numbers, booleans and dates."""
+    if not matches:
+        return NO_MATCH
+    usual = isinstance(value, str) and len(value) <= KEYWORD_IGNORE_ABOVE and not DATE_LIKE_RE.match(value)
+    return MATCH if usual else UNKNOWN
+
+
+def _term_result(value, wanted, kind: str = "field", ignore_case: bool = False) -> str:
+    """A term query on one document value."""
+    if isinstance(value, dict) or wanted is None:
+        return NO_MATCH if isinstance(value, dict) else UNKNOWN
+    have, want = _text(value), _text(wanted)
+    same_text = have.lower() == want.lower()
+    exact = have == want or (ignore_case and same_text)
+    if ignore_case and want == "":
+        return UNKNOWN  # OpenSearch and Elasticsearch differ
+    if kind == "keyword":
+        return _keyword_result(value, exact)
+    if exact:
+        return MATCH
+    if isinstance(value, bool):
+        return UNKNOWN if same_text else NO_MATCH
+    number = _number(wanted)
+    if isinstance(value, (int, float)):
+        return MATCH if number is not None and number == value else NO_MATCH
+    address = _ip(have)
+    if address is not None:
         try:
-            left = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-            right = datetime.fromisoformat(str(bound).replace("Z", "+00:00"))
-            if (left.tzinfo is None) != (right.tzinfo is None):
-                left, right = left.replace(tzinfo=None), right.replace(tzinfo=None)
+            if address in ipaddress.ip_network(want, strict=False):
+                return MATCH
         except ValueError:
-            return None
-    return {"gt": left > right, "gte": left >= right, "lt": left < right, "lte": left <= right}[op]
+            pass
+    start, end = _date(want), _date(want, round_up=True)
+    if start and _date(have):
+        return MATCH if start <= _date(have) <= end else NO_MATCH
+    if same_text or want.lower() in _all_tokens(have) or (number is not None and number == _number(have)):
+        return UNKNOWN  # a lowercase normalizer, an analyzed text field or a numeric mapping
+    return NO_MATCH
+
+
+def _contains_phrase(have: list[str], wanted: list[str], prefix: bool) -> bool:
+    size = len(wanted)
+    for start in range(len(have) - size + 1):
+        window = have[start : start + size]
+        last_ok = window[-1].startswith(wanted[-1]) if prefix else window[-1] == wanted[-1]
+        if last_ok and window[:-1] == wanted[:-1]:
+            return True
+    return False
+
+
+def _full_text_result(values: list, query, query_type: str, kind: str, options: dict) -> str:
+    """match, match_phrase or match_phrase_prefix on the values of one field.
+
+    The field is taken as text with the standard analyzer (or as a keyword,
+    number, date or ip when the query equals the value).
+    """
+    exact = [_term_result(value, query, kind) for value in values]
+    if kind == "keyword":
+        if query_type == "match_phrase_prefix":
+            return UNKNOWN if any(_text(v).startswith(_text(query)) for v in values) else NO_MATCH
+        return _any_of(exact)
+    if query_type == "match_phrase_prefix" and not _text(query).strip():
+        return UNKNOWN
+    if MATCH in exact:
+        return MATCH
+    if "analyzer" in options or any(DICTIONARY_SCRIPT_RE.search(_text(t)) for t in [query, *values]):
+        return UNKNOWN
+    results = []
+    for pattern in (STANDARD_TOKEN_RE, SIMPLE_TOKEN_RE):
+        wanted = _tokens(query, pattern)
+        if not wanted:
+            return UNKNOWN
+        have = [_tokens(value, pattern) for value in values if isinstance(value, str)]
+        present = {token for tokens in have for token in tokens}
+        if query_type == "match":
+            all_there = all(token in present for token in wanted)
+            some_there = any(token in present for token in wanted)
+            if str(options.get("operator", "or")).lower() == "and" or all_there:
+                result = MATCH if all_there else NO_MATCH
+            elif some_there:
+                result = UNKNOWN if "minimum_should_match" in options else MATCH
+            else:
+                result = NO_MATCH
+            if result == NO_MATCH and options.get("fuzziness") not in (None, 0, "0"):
+                result = UNKNOWN
+        else:
+            prefix = query_type == "match_phrase_prefix"
+            if any(_contains_phrase(tokens, wanted, prefix) for tokens in have):
+                result = MATCH
+            else:
+                near = options.get("slop") not in (None, 0, "0") and all(t in present for t in wanted[: len(wanted) - prefix])
+                result = UNKNOWN if near else NO_MATCH
+        if result == MATCH and any(DATE_LIKE_RE.match(_text(value)) for value in values):
+            result = UNKNOWN  # a date field has no words
+        results.append(result)
+    return results[0] if results[0] == results[1] else UNKNOWN
+
+
+def _pattern_result(value, pattern: "re.Pattern[str]", kind: str) -> str:
+    """prefix, wildcard or regexp on one value: the whole value (keyword) or one word of it (text)."""
+    if isinstance(value, dict):
+        return NO_MATCH
+    text = _text(value)
+    matches = bool(pattern.fullmatch(text))
+    if kind == "keyword":
+        return _keyword_result(value, matches)
+    if matches:
+        return MATCH if isinstance(value, str) else UNKNOWN
+    folded = re.compile(pattern.pattern, pattern.flags | re.IGNORECASE)
+    if folded.fullmatch(text) or any(pattern.fullmatch(token) for token in _all_tokens(text)):
+        return UNKNOWN
+    return NO_MATCH
+
+
+def _wildcard_regex(pattern: str) -> str:
+    out, i = [], 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "\\" and i + 1 < len(pattern):
+            i += 1
+            out.append(re.escape(pattern[i]))
+        else:
+            out.append(".*" if ch == "*" else "." if ch == "?" else re.escape(ch))
+        i += 1
+    return "".join(out)
+
+
+def _lucene_regex(pattern: str) -> str | None:
+    """A Lucene regular expression in Python syntax, or None when it cannot be translated.
+
+    Lucene always matches the whole term, so `^` and `$` are ordinary
+    characters there: `^error` never matches "error".
+    """
+    if set(pattern) & set('&~<>@#"') or "(?" in pattern or re.search(r"[*+?}]\+", pattern):
+        return None
+    out, i, in_class = [], 0, False
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "\\" and i + 1 < len(pattern):
+            i += 1
+            out.append("\\" + pattern[i] if pattern[i] in "dDsSwW" else re.escape(pattern[i]))
+        elif in_class:
+            in_class = ch != "]"
+            out.append(ch)
+        elif ch == "[":
+            in_class = True
+            out.append(ch)
+        else:
+            out.append("\\" + ch if ch in "^$" else ch)
+        i += 1
+    return "".join(out)
+
+
+def _range_result(value, spec: dict, kind: str) -> str:
+    """A range query on one value. Date math and custom formats are not simulated."""
+    if isinstance(value, dict):
+        return NO_MATCH
+    results = []
+    for op, bound in spec.items():
+        if op in ("boost", "_name"):
+            continue
+        if op not in ("gt", "gte", "lt", "lte") or bound is None or "now" in _text(bound) or "||" in _text(bound):
+            return UNKNOWN
+        results.append(_compare(value, bound, op, kind))
+    return _all_of(results) if results else UNKNOWN
+
+
+def _compare(value, bound, op: str, kind: str = "field") -> str:
+    def holds(left, right) -> str:
+        outcome = {"gt": left > right, "gte": left >= right, "lt": left < right, "lte": left <= right}[op]
+        return MATCH if outcome else NO_MATCH
+
+    if kind == "keyword":
+        return _keyword_result(value, holds(_text(value), _text(bound)) == MATCH)
+    left, right = _number(value), _number(bound)
+    if isinstance(value, (int, float)):
+        return holds(left, right) if left is not None and right is not None else UNKNOWN
+    if left is not None and right is not None:
+        as_number, as_text = holds(left, right), holds(value, _text(bound))
+        return as_number if as_number == as_text else UNKNOWN
+    start, limit = _date(value), _date(bound, round_up=op in ("gt", "lte"))
+    if start is not None and limit is not None:
+        as_date = holds(start, limit)
+        return as_date if as_date == MATCH or holds(value, _text(bound)) == NO_MATCH else UNKNOWN
+    low, high = _ip(value), _ip(bound)
+    if low is not None and high is not None and low.version == high.version:
+        return holds(low, high)
+    return UNKNOWN
 
 
 def _all_of(results: list[str]) -> str:
@@ -1231,11 +1551,43 @@ def _all_of(results: list[str]) -> str:
 def _any_of(results: list[str]) -> str:
     if any(r == MATCH for r in results):
         return MATCH
-    return NO_MATCH if results and all(r == NO_MATCH for r in results) else UNKNOWN
+    return UNKNOWN if any(r == UNKNOWN for r in results) else NO_MATCH
+
+
+def _bool_result(body: dict, doc: dict, missing: set) -> str:
+    required = [
+        evaluate_query(q, doc, missing) for key in ("must", "filter") for q in _as_list(body.get(key) or [])
+    ]
+    opposite = {MATCH: NO_MATCH, NO_MATCH: MATCH, UNKNOWN: UNKNOWN}
+    # A field that only must_not names may be absent: it is not reported as missing.
+    excluded = [opposite[evaluate_query(q, doc, set())] for q in _as_list(body.get("must_not") or [])]
+    parts = required + excluded
+    should = [evaluate_query(q, doc, missing) for q in _as_list(body.get("should") or [])]
+    minimum = body.get("minimum_should_match")
+    if should:
+        if minimum is None:
+            needed = 0 if required else 1
+        else:
+            try:
+                needed = int(minimum)
+            except (TypeError, ValueError):
+                needed = None  # percentages and combinations: not simulated
+            if needed is not None and needed < 0:
+                needed += len(should)
+        if needed is None:
+            parts.append(UNKNOWN)
+        elif sum(r != NO_MATCH for r in should) < needed:
+            parts.append(NO_MATCH)
+        elif sum(r == MATCH for r in should) < needed:
+            parts.append(UNKNOWN)
+    return _all_of(parts) if parts else MATCH
 
 
 def evaluate_query(query, doc: dict, missing: set) -> str:
-    """Simulate one Elasticsearch/OpenSearch query clause on a document."""
+    """Simulate one Elasticsearch/OpenSearch query clause on a document.
+
+    Names of queried fields that the document does not have are added to `missing`.
+    """
     if isinstance(query, list):
         return _all_of([evaluate_query(q, doc, missing) for q in query])
     if not isinstance(query, dict) or len(query) != 1:
@@ -1243,102 +1595,71 @@ def evaluate_query(query, doc: dict, missing: set) -> str:
     kind, body = next(iter(query.items()))
     if kind in ("query", "filter"):
         return evaluate_query(body, doc, missing)
-    if kind == "constant_score" and isinstance(body, dict):
-        return evaluate_query(body.get("filter"), doc, missing)
     if kind == "match_all":
         return MATCH
     if kind == "match_none":
         return NO_MATCH
-    if kind == "bool" and isinstance(body, dict):
-        required = [
-            evaluate_query(q, doc, missing)
-            for key in ("must", "filter")
-            for q in _as_list(body.get(key) or [])
-        ]
-        should = [evaluate_query(q, doc, missing) for q in _as_list(body.get("should") or [])]
-        # must_not: a possible match is never certain, so only a certain NO
-        # inside must_not makes the clause a match; anything else is unknown.
-        must_not = [
-            MATCH if evaluate_query(q, doc, set()) == NO_MATCH else UNKNOWN
-            for q in _as_list(body.get("must_not") or [])
-        ]
-        parts = required + must_not
-        minimum = body.get("minimum_should_match")
-        if should:
-            if not required and minimum in (None, 1, "1"):
-                parts.append(_any_of(should))
-            elif minimum not in (None, 0, "0"):
-                parts.append(UNKNOWN)
-        return _all_of(parts) if parts else MATCH
-    if kind == "exists" and isinstance(body, dict):
-        field = str(body.get("field", ""))
-        found, value = _field_value(doc, field)
-        if not found or value in (None, [], ""):
-            missing.add(field)
-            return NO_MATCH
-        return MATCH
-    if kind == "terms":
-        if not isinstance(body, dict):
-            return UNKNOWN
-        fields = [(f, v) for f, v in body.items() if f not in ("boost", "_name")]
-        if len(fields) != 1 or not isinstance(fields[0][1], list):
-            return UNKNOWN
-        field, wanted = fields[0]
-        found, value = _field_value(doc, field)
-        if not found or value is None:
-            missing.add(field)
-            return NO_MATCH
-        return _any_of([_term_result(value, item) for item in wanted]) if wanted else NO_MATCH
-    if kind not in SIMULATED_FIELD_QUERIES or not isinstance(body, dict):
-        return UNKNOWN  # query_string, script, nested, geo, ...: not simulated
-    fields = [(f, v) for f, v in body.items() if f not in ("boost", "_name")]
-    if len(fields) != 1:
+    if not isinstance(body, dict):
         return UNKNOWN
-    field, spec = fields[0]
-    options = spec if isinstance(spec, dict) else {}
-    inner = SIMULATED_FIELD_QUERIES[kind]
-    wanted = spec if not isinstance(spec, dict) else spec.get(inner, spec.get("value")) if inner else spec
-    found, value = _field_value(doc, field)
-    if not found or value is None:
+    if kind == "constant_score":
+        return evaluate_query(body.get("filter"), doc, missing)
+    if kind == "bool":
+        return _bool_result(body, doc, missing)
+    if kind == "exists":
+        field, spec = str(body.get("field", "")), {}
+    elif kind == "terms" or kind in SIMULATED_FIELD_QUERIES:
+        fields = [(f, v) for f, v in body.items() if f not in ("boost", "_name")]
+        if len(fields) != 1:
+            return UNKNOWN
+        field, spec = str(fields[0][0]), fields[0][1]
+    else:
+        return UNKNOWN  # query_string, script, nested, geo, ...: not simulated
+
+    values, field_kind = lookup_field(doc, field)
+    if field_kind == "missing":
         missing.add(field)
         return NO_MATCH
-    if kind == "term":
-        return _term_result(value, wanted)
-    if kind in ("match", "match_phrase", "match_phrase_prefix"):
-        if not isinstance(wanted, (str, int, float)) or isinstance(wanted, bool):
-            return UNKNOWN
-        mode = {"match": "any", "match_phrase": "phrase", "match_phrase_prefix": "phrase_prefix"}[kind]
-        return _text_query_result(value, str(wanted), mode, str(options.get("operator", "or")).lower())
-    if kind == "prefix":
-        if not isinstance(wanted, str):
-            return UNKNOWN
-        return MATCH if any(str(v).lower().startswith(wanted.lower()) for v in _as_list(value)) else NO_MATCH
-    if kind == "wildcard":
-        if not isinstance(wanted, str):
-            return UNKNOWN
-        regex = _wildcard_regex(wanted)
-        return MATCH if any(regex.fullmatch(str(v)) for v in _as_list(value)) else NO_MATCH
-    if kind == "regexp":
-        if not isinstance(wanted, str) or set(wanted) & set("&~<>@#"):
-            return UNKNOWN  # Lucene-only operators
-        try:
-            regex = re.compile(wanted, re.DOTALL)
-        except re.error:
-            return UNKNOWN
-        return MATCH if any(regex.fullmatch(str(v)) for v in _as_list(value)) else NO_MATCH
-    # range
-    if not isinstance(wanted, dict):
+    if field_kind == "meta":
+        return UNKNOWN  # _index, _tier, ...: not part of the sample document
+    if not values:
+        return NO_MATCH
+    if field_kind == "other":
+        return UNKNOWN  # an unknown analyzer
+    if kind == "exists":
+        if field_kind == "keyword":
+            return _any_of([_keyword_result(v, True) for v in values])
+        return MATCH if _has_value(values) else NO_MATCH
+    if kind == "terms":
+        if not isinstance(spec, list):
+            return UNKNOWN  # terms lookup
+        return _any_of([_term_result(v, item, field_kind) for v in values for item in spec])
+
+    options = spec if isinstance(spec, dict) else {}
+    if kind == "range":
+        return _any_of([_range_result(v, options, field_kind) for v in values]) if options else UNKNOWN
+    wanted = spec
+    if options:
+        wanted = next((options[key] for key in SIMULATED_FIELD_QUERIES[kind] if key in options), None)
+    if wanted is None or isinstance(wanted, (dict, list)):
         return UNKNOWN
-    results = []
-    for op in ("gt", "gte", "lt", "lte"):
-        if op in wanted:
-            if isinstance(wanted[op], str) and "now" in wanted[op]:
-                return UNKNOWN  # date math depends on the run time
-            outcome = [_compare(v, wanted[op], op) for v in _as_list(value)]
-            if any(o is None for o in outcome):
-                return UNKNOWN
-            results.append(MATCH if any(outcome) else NO_MATCH)
-    return _all_of(results) if results else UNKNOWN
+    ignore_case = str(options.get("case_insensitive", "")).lower() == "true"
+    if kind == "term":
+        return _any_of([_term_result(v, wanted, field_kind, ignore_case) for v in values])
+    if kind in ("match", "match_phrase", "match_phrase_prefix"):
+        return _full_text_result(values, wanted, kind, field_kind, options)
+    text = _text(wanted)
+    source = {
+        "prefix": lambda: re.escape(text) + ".*",
+        "wildcard": lambda: _wildcard_regex(text),
+        "regexp": lambda: _lucene_regex(text),
+    }[kind]()
+    try:
+        pattern = re.compile(source, re.DOTALL | (re.IGNORECASE if ignore_case else 0)) if source is not None else None
+    except re.error:
+        pattern = None
+    if pattern is None:
+        return UNKNOWN
+    return _any_of([_pattern_result(v, pattern, field_kind) for v in values])
 
 
 def filter_documents(documents: list, filters) -> dict:
@@ -1363,7 +1684,7 @@ def filter_documents(documents: list, filters) -> dict:
     never_present = sorted(
         field
         for field in missing_fields
-        if field and not any(isinstance(d, dict) and _field_value(d, field)[0] for d in documents)
+        if field and not any(isinstance(d, dict) and lookup_field(d, field)[1] != "missing" for d in documents)
     )
     return {
         "kept": kept,
@@ -1374,13 +1695,34 @@ def filter_documents(documents: list, filters) -> dict:
     }
 
 
-def describe_filter_result(info: dict | None) -> str:
-    if not info or not info.get("excluded"):
+def combine_filter_info(infos: list) -> dict | None:
+    """One filter result for several samples (an expect file for all of them)."""
+    known = [info for info in infos if info]
+    if not known:
+        return None
+    fields = set.intersection(*(set(info["fields_not_in_sample"]) for info in known))
+    return {
+        **{key: sum(info[key] for info in known) for key in ("excluded", "uncertain", "total")},
+        "fields_not_in_sample": sorted(fields),
+    }
+
+
+def describe_filter_result(info: dict | None, explain_kept: bool = False) -> str:
+    """What the filter simulation did. explain_kept (for a mismatch): also the
+    documents that were kept because the filter could not be decided."""
+    if not info:
         return ""
-    text = f"filter excluded {info['excluded']} of {info['total']} sample document(s)"
-    if info.get("fields_not_in_sample"):
-        text += "; filter field(s) not in any sample document: " + ", ".join(info["fields_not_in_sample"])
-    return text
+    parts = []
+    if info.get("excluded"):
+        parts.append(f"filter excluded {info['excluded']} of {info['total']} sample document(s)")
+        if info.get("fields_not_in_sample"):
+            parts.append("filter field(s) not in any sample document: " + ", ".join(info["fields_not_in_sample"]))
+    if explain_kept and info.get("uncertain"):
+        parts.append(
+            f"{info['uncertain']} of {info['total']} sample document(s) kept although the filter could not be "
+            "decided offline (query type not simulated, or it depends on the index mapping)"
+        )
+    return "; ".join(parts)
 
 
 # --- Plaintext secrets --------------------------------------------------------
@@ -1398,15 +1740,22 @@ URL_PARAM_RE = re.compile(r"[?&]([^=&#\s]+)=([^&#\s]*)")
 SECRET_URL_PARAM_RE = re.compile(
     r"^(.*token|.*secret|.*password|passwd|pwd|.*api[_-]?key|key|sig|signature|auth)$", re.IGNORECASE
 )
-AUTH_VALUE_RE = re.compile(r"^\s*(bearer|basic|token|apikey|api-key|ssws|splunk)\s+\S{8,}", re.IGNORECASE)
+# "Bearer <token>" as a whole value. The token must look like one (a digit, `=`,
+# `+`, `/` or a capital inside a word): "Token expired" is a sentence.
+AUTH_VALUE_RE = re.compile(
+    r"\s*(?i:bearer|basic|token|apikey|api-key|ssws|splunk)\s+(?=\S*(?:[\d=+/]|[a-z][A-Z]))\S{8,}\s*"
+)
+TEXT_KEYS = ("name", "description", "alert_text", "alert_subject")
 SECRET_SKIP_KEYS = ("filter", "query_key", "compare_key", "aggregation_key")
+# ${NAME}, $NAME. A `$` in the middle of a word ("S3cr$et") is part of the text.
+ENV_REFERENCE_RE = re.compile(r"\$\{[^}]+\}|(?:^|[\s:=/,&?.-])\$[A-Za-z_]\w*|\$[A-Z][A-Z0-9_]{2,}")
 
 
 def _is_env_reference(text: str) -> bool:
-    return "$" in text
+    return bool(ENV_REFERENCE_RE.search(text))
 
 
-def _value_secret(text: str) -> str | None:
+def _value_secret(text: str, is_text: bool = False) -> str | None:
     """Why a string value contains a secret, without the secret, or None."""
     match = URL_USERINFO_RE.search(text)
     if match and match.group(1) and not _is_env_reference(match.group(1)):
@@ -1414,7 +1763,7 @@ def _value_secret(text: str) -> str | None:
     for name, value in URL_PARAM_RE.findall(text):
         if value and SECRET_URL_PARAM_RE.match(name) and not _is_env_reference(value):
             return f"has a secret URL parameter '{name}' ({len(text)} characters)"
-    if AUTH_VALUE_RE.match(text) and not _is_env_reference(text):
+    if not is_text and AUTH_VALUE_RE.fullmatch(text) and not _is_env_reference(text):
         return f"has a literal Authorization value ({len(text)} characters)"
     return None
 
@@ -1449,10 +1798,11 @@ def secret_findings(node, path: str = "") -> list[str]:
 
 
 def _value_findings(value, here: str) -> list[str]:
+    is_text = here.rpartition(".")[2] in TEXT_KEYS
     items = value if isinstance(value, list) else [value]
     for index, item in enumerate(items):
         if isinstance(item, str):
-            reason = _value_secret(item)
+            reason = _value_secret(item, is_text)
             if reason:
                 where = f"{here}[{index}]" if isinstance(value, list) else here
                 return [f"{where} {reason}"]
@@ -1472,24 +1822,57 @@ def load_rule_data(rule: Path) -> dict | None:
 
 # Settings that decide what a rule queries and when it matches. Two rules with
 # the same values query the same data and fire on the same events.
-LOGIC_KEYS = (
-    "index", "type", "filter", "query_key", "compare_key", "timeframe", "num_events",
-    "threshold", "threshold_ref", "threshold_cur", "spike_height", "spike_type",
-    "metric_agg_key", "metric_agg_type", "max_threshold", "min_threshold", "cardinality_field",
-    "max_cardinality", "min_cardinality", "blacklist", "whitelist", "fields", "terms_size",
-    "use_count_query", "use_terms_query", "timestamp_field", "buffer_time", "run_every",
+LOGIC_KEYS = frozenset(
+    """
+    index type filter query_key compare_key timeframe num_events threshold threshold_ref
+    threshold_cur spike_height spike_type field_value metric_agg_key metric_agg_type metric_agg_script
+    percentile_range max_threshold min_threshold cardinality_field max_cardinality min_cardinality
+    match_bucket_filter min_percentage max_percentage min_denominator min_doc_count bucket_interval
+    sync_bucket_interval allow_buffer_time_overlap use_run_every_query_size blacklist whitelist
+    filter_by_list ignore_null fields terms_size terms_window_size window_step_size
+    use_keyword_postfix alert_on_missing_field alert_on_new_data forget_keys attach_related
+    use_count_query use_terms_query timestamp_field buffer_time run_every query_delay
+    limit_execution match_enhancements run_enhancements_first scan_entire_timeframe use_strftime_index
+    es_host es_hosts es_port es_url_prefix
+    """.split()
 )
+BUILTIN_RULE_TYPES = frozenset(
+    "any blacklist whitelist change frequency spike spike_aggregation flatline new_term cardinality "
+    "metric_aggregation percentage_match".split()
+)
+# A custom rule type can read any option: everything except these is compared.
+DESCRIPTIVE_KEYS = frozenset(("name", "description", "owner", "priority", "category", "alert", "is_enabled"))
+
+
+def _plain(node):
+    """JSON-ready copy with text keys (YAML keys can be numbers, dates, ...)."""
+    if isinstance(node, dict):
+        return {str(key): _plain(value) for key, value in node.items()}
+    if isinstance(node, list):
+        return [_plain(value) for value in node]
+    return node
 
 
 def logic_fingerprint(data: dict | None) -> str | None:
-    if not data or ("filter" not in data and "index" not in data):
+    """Rules with the same fingerprint run the same query and logic. None: not compared."""
+    if not data or ("filter" not in data and "index" not in data) or is_disabled(data):
         return None
-    picked = {key: data.get(key) for key in LOGIC_KEYS if key in data}
+    builtin = str(data.get("type")) in BUILTIN_RULE_TYPES
+    picked = {
+        key: value
+        for key, value in data.items()
+        if (key in LOGIC_KEYS if builtin else key not in DESCRIPTIVE_KEYS)
+    }
     if isinstance(picked.get("index"), str):
         picked["index"] = ",".join(
             sorted(part.strip() for part in picked["index"].split(",") if part.strip())
         )
-    return json.dumps(picked, sort_keys=True, default=str)
+    return json.dumps(_plain(picked), sort_keys=True, default=str)
+
+
+def is_disabled(data: dict) -> bool:
+    """`is_enabled: false`: ElastAlert loads the rule but never runs it."""
+    return "is_enabled" in data and not data["is_enabled"]
 
 
 def load_sample_documents(sample: Path) -> tuple[list | None, str, str]:
@@ -1522,7 +1905,10 @@ def load_sample_documents(sample: Path) -> tuple[list | None, str, str]:
         for hit in data["hits"]["hits"]:
             if not isinstance(hit, dict):
                 continue
-            source = dict(hit.get("_source") or {})
+            source = hit.get("_source") or {}
+            if not isinstance(source, dict):
+                return None, "", f"sample: _source of hit {len(documents)} is not a JSON object"
+            source = dict(source)
             if not source and isinstance(hit.get("fields"), dict):
                 source = {
                     key: value[0] if isinstance(value, list) and len(value) == 1 else value
@@ -1704,6 +2090,15 @@ def matches_from_summary(stdout: str):
         return None
 
 
+def rule_name_from_summary(stdout: str) -> str:
+    """The rule name ElastAlert used in this run ('' without a run summary)."""
+    value = parse_json_lenient(stdout)
+    try:
+        return str(value["writeback"]["elastalert_status"]["rule_name"])
+    except (TypeError, KeyError):
+        return ""
+
+
 def check_expectation(expectation: dict, actual: dict, log_mode: bool, aggregation_rule: bool = False):
     """Return (kinds, invalid, mismatches) for one expectation and one actual result."""
     kinds: set[str] = set()
@@ -1816,22 +2211,15 @@ def prepare_offline_config(repo_root: Path, report_dir: Path) -> Path:
     return config_path
 
 
-def extract_rule_name(rule_text: str, fallback: str) -> str:
-    """Return the top-level `name:` from a rule file, falling back to filename stem."""
-    try:
-        import yaml  # optional at runtime; ElastAlert2 images ship PyYAML
-    except Exception:  # noqa: BLE001 - fall back to simple parsing
-        yaml = None
-    if yaml is not None:
-        try:
-            data = yaml.safe_load(rule_text or "")
-            if isinstance(data, dict):
-                value = data.get("name")
-                if isinstance(value, (str, int, float)) and str(value).strip():
-                    return str(value).strip()
-        except Exception:  # noqa: BLE001 - malformed YAML is reported by the schema check
-            pass
-    match = re.search(r"^\s*name\s*:\s*(.+?)\s*$", rule_text or "", re.MULTILINE)
+def rule_display_name(rule_data: dict | None, rule_text: str, fallback: str) -> str:
+    """The rule's `name:` (also from an imported file), else the filename stem."""
+    if rule_data:
+        value = rule_data.get("name")
+        if isinstance(value, (str, int, float)) and str(value).strip():
+            return str(value).strip()
+        return fallback
+    # The file cannot be read as YAML (reported as an ERROR): find the line.
+    match = re.search(r"^name\s*:\s*(.+?)\s*$", rule_text or "", re.MULTILINE)
     if match:
         value = match.group(1).strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
@@ -1848,21 +2236,39 @@ def extract_rule_name(rule_text: str, fallback: str) -> str:
 
 
 def _source_defines_class(source: str, class_name: str) -> bool:
+    """Whether a module can provide the name: defined, assigned or imported there.
+
+    Only a name that is certainly absent gives False. The load check imports
+    the module for real, so an import that fails is still reported.
+    """
     try:
         tree = ast.parse(source)
-    except SyntaxError:
-        return False
-    return any(isinstance(node, ast.ClassDef) and node.name == class_name for node in tree.body)
+    except (SyntaxError, ValueError):
+        return True  # the load check reports the syntax error
+    for node in _module_statements(tree.body):
+        names: list[str] = []
+        if isinstance(node, ast.ClassDef):
+            names = [node.name]
+        elif isinstance(node, ast.FunctionDef) and node.name == "__getattr__":
+            return True
+        elif isinstance(node, ast.Assign):
+            names = [target.id for target in node.targets if isinstance(target, ast.Name)]
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = [alias.asname or alias.name for alias in node.names]
+        if class_name in names or "*" in names:
+            return True
+    return False
 
 
-def _module_has_class(module_name: str, class_name: str, repo_root: Path) -> bool:
+def _module_has_class(module_name: str, class_name: str, roots: list[Path]) -> bool:
     rel_parts = module_name.split(".")
-    for candidate in (
-        repo_root.joinpath(*rel_parts).with_suffix(".py"),
-        repo_root.joinpath(*rel_parts, "__init__.py"),
-    ):
-        if candidate.is_file():
-            return _source_defines_class(read_text(candidate), class_name)
+    for root in roots:
+        for candidate in (
+            root.joinpath(*rel_parts).with_suffix(".py"),
+            root.joinpath(*rel_parts, "__init__.py"),
+        ):
+            if candidate.is_file():
+                return _source_defines_class(read_text(candidate), class_name)
     try:
         spec = importlib.util.find_spec(module_name)
     except (ImportError, AttributeError, ValueError):
@@ -1874,18 +2280,16 @@ def _module_has_class(module_name: str, class_name: str, repo_root: Path) -> boo
     return True
 
 
-
-
 def _custom_alerter_available(alert_name: str, custom_alerters: list[dict], repo_root: Path) -> bool:
     module_name, class_name = alert_name.rsplit(".", 1)
+    roots = [repo_root]
     for alerter in custom_alerters or []:
         if alerter.get("module") == module_name and class_name in alerter.get("classes", []):
             return True
-    top = module_name.split(".", 1)[0]
-    known_packages = {a.get("module", "").split(".", 1)[0] for a in custom_alerters or []}
-    if top == "custom_filters" or top in known_packages:
-        return False  # the package was scanned and the class is not in it
-    return _module_has_class(module_name, class_name, repo_root)
+        root = Path(alerter.get("root") or repo_root)
+        if root not in roots:
+            roots.append(root)
+    return _module_has_class(module_name, class_name, roots)
 
 
 LOGIC_SAFE_EXTRA_CHARS = "_-."
@@ -1912,9 +2316,8 @@ def _format_special_chars(chars: list[str]) -> str:
 #     intended pattern), so special characters are not checked;
 #   - full-text queries have no syntax, but the analyzer drops punctuation, so
 #     "a|b" also matches "a b" -> FILTER_SPECIAL_CHAR (WARN);
-#   - query_string is Lucene syntax: definite syntax errors (unbalanced quotes,
-#     brackets, parentheses, unterminated /regex/) are FILTER_QUERY_SYNTAX
-#     (FAIL); a terminated /.../ is a regex and only warns;
+#   - query_string is Lucene syntax: a text the query parser refuses is
+#     FILTER_QUERY_SYNTAX (ERROR); a terminated /.../ is a regex and only warns;
 #   - simple_query_string never errors, but '|' means OR and a leading '+'/'-'
 #     means must/must-not -> WARN.
 # Values under query types not listed here are not checked (unknown semantics);
@@ -1945,17 +2348,26 @@ FULL_TEXT_QUERY_TYPES = frozenset(
 )
 
 
+def _is_keyword_field(field) -> bool:
+    """`x.keyword` / `x.raw`: not analyzed, so the text is matched as written."""
+    return str(field).split("^", 1)[0].rpartition(".")[2] in KEYWORD_SUFFIXES
+
+
 def _full_text_values(body):
-    """Yield the query text of a match-family query body."""
+    """Yield the query text of a match-family query body on analyzed fields."""
     if isinstance(body, str):
         yield body
         return
     if not isinstance(body, dict):
         return
     if isinstance(body.get("query"), str) and ("fields" in body or len(body) > 1):
-        yield body["query"]  # multi_match / combined_fields
+        fields = _as_list(body.get("fields") or [])  # multi_match / combined_fields
+        if not fields or not all(_is_keyword_field(field) for field in fields):
+            yield body["query"]
         return
-    for value in body.values():
+    for field, value in body.items():
+        if _is_keyword_field(field):
+            continue
         if isinstance(value, str):
             yield value
         elif isinstance(value, dict) and isinstance(value.get("query"), str):
@@ -1970,66 +2382,217 @@ def _query_text(body):
     return None
 
 
-def query_string_issues(text: str) -> tuple[list[str], list[str]]:
-    """Return (errors, warnings) for Lucene query_string syntax mistakes.
+# --- query_string (Lucene) syntax ---------------------------------------------
+# The token rules and the grammar of Lucene's classic query parser, which
+# Elasticsearch and OpenSearch use for `query_string`. A query this parser
+# refuses is refused by the cluster, so the rule would fail on every run.
+_LUCENE_SPACE = " \t\n\r\u3000"
+_LUCENE_START = r"""(?:[^ \t\n\r\u3000+\-!():^\[\]"{}~*?\\/]|\\[\s\S])"""
+_LUCENE_CHAR = rf"(?:{_LUCENE_START}|[-+])"
+_LUCENE_QUOTED = r'"(?:[^"\\]|\\[\s\S])*"'
+# The longest match wins; on a tie the earlier line wins.
+LUCENE_TOKENS = [
+    (name, re.compile(pattern))
+    for name, pattern in (
+        ("AND", r"AND|&&"),
+        ("OR", r"OR|\|\|"),
+        ("NOT", r"NOT|!"),
+        ("+", r"\+"),
+        ("-", r"-"),
+        ("BARE", rf"[+\-!][{_LUCENE_SPACE}]"),
+        ("(", r"\("),
+        (")", r"\)"),
+        (":", r":"),
+        ("STAR", r"\*"),
+        ("^", r"\^"),
+        ("QUOTED", _LUCENE_QUOTED),
+        ("TERM", rf"{_LUCENE_START}{_LUCENE_CHAR}*"),
+        ("~", rf"~{_LUCENE_CHAR}*"),
+        ("PREFIX", rf"{_LUCENE_START}{_LUCENE_CHAR}*\*"),
+        ("WILD", rf"(?:{_LUCENE_START}|[*?])(?:{_LUCENE_CHAR}|[*?])*"),
+        ("REGEX", r"/(?:\\/|[^/])*/"),
+        ("[", r"[\[{]"),
+    )
+]
+LUCENE_RANGE_TOKENS = [
+    (name, re.compile(pattern))
+    for name, pattern in (("TO", r"TO"), ("]", r"[\]}]"), ("QUOTED", _LUCENE_QUOTED), ("GOOP", r"[^ \]}]+"))
+]
+LUCENE_BOOST = re.compile(r"[0-9]+(?:\.[0-9]+)?")
 
-    Backslash escapes and quoted phrases are honoured. Errors are constructs
-    Elasticsearch rejects; warnings are valid syntax that is easy to write by
-    accident.
-    """
-    errors: list[str] = []
-    warnings: list[str] = []
-    depth = 0
-    range_open = range_close = 0
-    in_quote = False
-    regexes = 0
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if ch == "\\":
-            i += 2
+
+class LuceneSyntaxError(ValueError):
+    pass
+
+
+def lucene_tokens(text: str) -> tuple[list[tuple[str, str]], str]:
+    """([(type, text), ...], problem): the tokens up to the first character that fits none."""
+    tokens: list[tuple[str, str]] = []
+    position, state = 0, "default"
+    while position < len(text):
+        if state == "boost":
+            match = LUCENE_BOOST.match(text, position)
+            if not match:
+                return tokens, "'^' must be followed by a number (escape it as '\\^' or quote the text)"
+            tokens.append(("NUMBER", match.group()))
+            position, state = match.end(), "default"
             continue
-        if in_quote:
-            if ch == '"':
-                in_quote = False
-            i += 1
+        if text[position] in _LUCENE_SPACE:
+            position += 1
             continue
-        if ch == '"':
-            in_quote = True
-        elif ch == "/":
-            end = i + 1
-            while end < n and text[end] != "/":
-                end += 2 if text[end] == "\\" else 1
-            if end >= n:
-                errors.append(
+        best_name, best = "", ""
+        for name, pattern in LUCENE_RANGE_TOKENS if state == "range" else LUCENE_TOKENS:
+            match = pattern.match(text, position)
+            if match and len(match.group()) > len(best):
+                best_name, best = name, match.group()
+        if not best:
+            if text[position] == '"':
+                return tokens, "unbalanced '\"'"
+            if text[position] == "/":
+                return tokens, (
                     "unescaped '/' starts a regular expression that is never closed "
                     "(escape it as '\\/' or quote the text)"
                 )
-                break
-            regexes += 1
-            i = end
-        elif ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth < 0:
-                errors.append("')' without matching '('")
-                depth = 0
-        elif ch in "[{":
-            range_open += 1
-        elif ch in "]}":
-            range_close += 1
-        i += 1
-    if in_quote:
-        errors.append("unbalanced '\"'")
-    if depth > 0:
-        errors.append("'(' without matching ')'")
-    if range_open != range_close:
-        errors.append("unbalanced range brackets '[' '{' / ']' '}'")
-    if regexes and not errors:
-        warnings.append("'/.../' is read as a regular expression, not literal text")
-    return errors, warnings
+            if text[position] in "[]{}":
+                return tokens, "unbalanced range brackets '[' '{' / ']' '}'"
+            return tokens, f"unexpected {text[position]!r}"
+        tokens.append((best_name, best))
+        position += len(best)
+        if best_name == "[":
+            state = "range"
+        elif best_name == "]":
+            state = "default"
+        elif best_name == "^":
+            state = "boost"
+    if state == "boost":
+        return tokens, "'^' must be followed by a number (escape it as '\\^' or quote the text)"
+    if state == "range":
+        return tokens, "unbalanced range brackets '[' '{' / ']' '}'"
+    return tokens, ""
+
+
+FUZZINESS_RE = re.compile(r"[+-]?[0-9]+(?:\.[0-9]*)?|AUTO(?::[0-9]+,[0-9]+)?", re.IGNORECASE)
+LUCENE_VALUES = ("TERM", "STAR", "PREFIX", "WILD", "REGEX", "BARE")
+
+
+def lucene_syntax_problem(text: str) -> str:
+    """Why Elasticsearch/OpenSearch would refuse a query_string text, or ''."""
+    tokens, problem = lucene_tokens(text)
+    if problem:
+        return problem
+    if not tokens:
+        return ""  # an empty query is accepted (it matches nothing)
+    position = 0
+
+    def kind(offset: int = 0) -> str:
+        index = position + offset
+        return tokens[index][0] if index < len(tokens) else "END"
+
+    def fail(depth: int):
+        found = tokens[position][1].strip() if position < len(tokens) else ""
+        before = tokens[position - 1][1].strip() if position else ""
+        before_kind = tokens[position - 1][0] if position else ""
+        if kind() == ")" and depth == 0:
+            raise LuceneSyntaxError("')' without matching '('")
+        if kind() in ("END", ")"):
+            if before_kind == ":":
+                raise LuceneSyntaxError(f"no value after '{tokens[position - 2][1]}:'")
+            if before_kind in ("AND", "OR", "NOT", "+", "-"):
+                raise LuceneSyntaxError(f"nothing after '{before}'")
+            if before_kind == "(":
+                raise LuceneSyntaxError("empty parentheses '()'" if found else "'(' without matching ')'")
+            raise LuceneSyntaxError("'(' without matching ')'" if depth else "the query ends too early")
+        if kind() in ("AND", "OR"):
+            raise LuceneSyntaxError(f"no search term before '{found}'")
+        if kind() == ":":
+            raise LuceneSyntaxError("unexpected ':' (escape it as '\\:' or put the text in double quotes)")
+        raise LuceneSyntaxError(f"unexpected '{found}'" + (f" after '{before}'" if before else ""))
+
+    def clauses(depth: int) -> None:
+        nonlocal position
+        first = True
+        while first or kind() not in ("END", ")"):
+            if not first and kind() in ("AND", "OR"):
+                position += 1
+            if kind() in ("+", "-", "NOT"):
+                position += 1
+            if kind() in ("TERM", "STAR") and kind(1) == ":":
+                position += 2
+            clause(depth)
+            first = False
+
+    def boost() -> None:
+        nonlocal position
+        if kind() == "^":
+            position += 2  # the tokens guarantee a number after '^'
+
+    def fuzzy(is_term: bool) -> None:
+        nonlocal position
+        value = tokens[position][1][1:]
+        position += 1
+        if is_term and value and not FUZZINESS_RE.fullmatch(value):
+            raise LuceneSyntaxError(f"'~{value}': a number must follow '~' (escape it as '\\~' or quote the text)")
+
+    def clause(depth: int) -> None:
+        nonlocal position
+        if kind() == "(":
+            position += 1
+            clauses(depth + 1)
+            if kind() != ")":
+                fail(depth + 1)
+            position += 1
+            boost()
+        elif kind() in LUCENE_VALUES or kind() == "QUOTED":
+            is_term = kind() == "TERM"
+            position += 1
+            if kind() == "~":
+                fuzzy(is_term)
+                boost()
+            elif kind() == "^":
+                boost()
+                if kind() == "~":
+                    fuzzy(is_term)
+        elif kind() == "[":
+            position += 1
+            if kind() not in ("GOOP", "QUOTED", "TO"):
+                raise LuceneSyntaxError("a range needs two values: [from TO to]")
+            position += 1
+            if kind() != "TO":
+                raise LuceneSyntaxError("a range needs 'TO' between its values: [from TO to]")
+            position += 1
+            if kind() not in ("GOOP", "QUOTED", "TO"):
+                raise LuceneSyntaxError("a range needs two values: [from TO to]")
+            position += 1
+            if kind() != "]":
+                raise LuceneSyntaxError("a range needs exactly two values: [from TO to]")
+            position += 1
+            boost()
+        else:
+            fail(depth)
+
+    try:
+        clauses(0)
+        if position < len(tokens):
+            fail(0)
+    except LuceneSyntaxError as exc:
+        return str(exc)
+    except RecursionError:
+        return "too many nested parentheses"
+    return ""
+
+
+def query_string_issues(text: str) -> tuple[list[str], list[str]]:
+    """Return (errors, warnings) for Lucene query_string syntax mistakes.
+
+    Errors are texts Elasticsearch rejects; warnings are valid syntax that is
+    easy to write by accident.
+    """
+    problem = lucene_syntax_problem(text)
+    if problem:
+        return [problem], []
+    if any(kind == "REGEX" for kind, _token in lucene_tokens(text)[0]):
+        return [], ["'/.../' is read as a regular expression, not literal text"]
+    return [], []
 
 
 def simple_query_string_warnings(text: str) -> list[str]:
@@ -2093,7 +2656,6 @@ EXPENSIVE_QUERY_TYPES = {
     "has_parent": "has_parent join query",
     "percolate": "percolate query",
 }
-LEADING_WILDCARD_RE = re.compile(r"(?:^|[\s(\[{:!+\-])[*?]+[^\s*?()\[\]{}:]")
 LEADING_DOT_STAR_RE = re.compile(r"^\.[*+?]")
 # Rule types that query aggregations instead of fetching documents.
 AGGREGATION_RULE_TYPES = {"metric_aggregation", "spike_aggregation", "percentage_match", "new_term"}
@@ -2136,17 +2698,14 @@ def _query_string_load(text: str) -> tuple[list[str], list[str]]:
     """Leading wildcards and regexes inside Lucene query_string text."""
     errors: list[str] = []
     warnings: list[str] = []
-    plain = re.sub(r"\\.", "x", text)              # escaped characters are literal
-    plain = re.sub(r'"[^"]*"', '"q"', plain)         # quoted phrases are literal
-    for regex in re.findall(r"/((?:[^/\\]|\\.)*)/", plain):
-        if LEADING_DOT_STAR_RE.match(regex):
-            errors.append(f"regex /{regex}/ starts with '.*' and scans every term")
-        else:
-            warnings.append(f"regex /{regex}/")
-    without_regex = re.sub(r"/(?:[^/\\]|\\.)*/", " ", plain)
-    for match in LEADING_WILDCARD_RE.finditer(without_regex):
-        token = match.group(0).strip(" ([{:!+-")
-        errors.append(f"leading wildcard '{token}...' scans every term")
+    for kind, token in lucene_tokens(text)[0]:
+        if kind == "REGEX":
+            if LEADING_DOT_STAR_RE.match(token[1:-1]):
+                errors.append(f"regex {token} starts with '.*' and scans every term")
+            else:
+                warnings.append(f"regex {token}")
+        elif kind == "WILD" and token[0] in "*?" and token.strip("*?"):
+            errors.append(f"leading wildcard '{token}' scans every term")
     return errors, warnings
 
 
@@ -2216,7 +2775,9 @@ def rule_load_issues(data: dict) -> list[tuple[str, str]]:
     fetches_documents = not (
         data.get("use_count_query") or data.get("use_terms_query")
     ) and str(data.get("type", "")) not in AGGREGATION_RULE_TYPES
-    if fetches_documents and not data.get("filter"):
+    # ElastAlert turns `blacklist` into a query filter (unless filter_by_list is false).
+    listed = data.get("blacklist") and data.get("filter_by_list", True)
+    if fetches_documents and not data.get("filter") and not listed:
         issues.append(
             ("RULE_NO_FILTER", "no filter: every document of the index pattern is fetched on every run")
         )
@@ -2332,7 +2893,10 @@ def check_rule_preflight(
         bad_chars = [
             f"U+{ord(ch):04X}"
             for ch in name
-            if ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F or ch in ("\u2028", "\u2029")
+            if ord(ch) < 32
+            or 0x7F <= ord(ch) <= 0x9F
+            or 0xD800 <= ord(ch) <= 0xDFFF  # half of a surrogate pair: not valid text
+            or ch in ("\u2028", "\u2029", "\ufffe", "\uffff")
         ]
         if bad_chars:
             issues.append(
@@ -2707,7 +3271,8 @@ def validate_rule(
 ) -> dict:
     rule_id = rule.stem
     rule_text = read_text(rule)
-    rule_name = extract_rule_name(rule_text, rule_id)
+    rule_data = load_rule_data(rule) or {}
+    rule_name = rule_display_name(rule_data, rule_text, rule_id)
     try:
         rel_rule = rule.relative_to(rules_dir).as_posix()
     except ValueError:
@@ -2836,7 +3401,6 @@ def validate_rule(
         result["actual_output"] = "valid"
         return finish(result)
 
-    rule_data = load_rule_data(rule) or {}
     if uses_aggregation_query(rule_data, result["load_check"]):
         result["status"] = "WARN"
         result["test_level"] = "Static"
@@ -2852,44 +3416,62 @@ def validate_rule(
 
     pairing, leftovers = pair_expectations(samples, expects)
     aggregated = bool(pairing) and all(isinstance(value, list) for value in pairing.values())
-    matched_alerters = select_custom_alerters(rule_text, custom_alerters or [])
+    # config.yaml settings are defaults for every rule, as in ElastAlert.
+    settings = {**config_defaults(config_path), **rule_data}
+    matched_alerters = select_custom_alerters(rule_data.get("alert"), custom_alerters or [])
     log_alerters = [
         alerter
         for alerter in matched_alerters
         if alerter.get("log_path_env") or alerter.get("log_dir_env")
     ]
     log_mode = bool(log_alerters)
-    alert_rule_path: Path | None = None
-    if log_mode:
-        alert_rule_path, isolation_error = write_alert_only_rule(rule, log_alerters)
-        if alert_rule_path is None:
+    disabled = is_disabled(rule_data)
+    # Temporary copies, deleted after the runs: `debug` only for a disabled rule.
+    copies: dict[str, Path] = {}
+
+    def remove_copies() -> None:
+        for path in copies.values():
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+    for kind, needed, only in (("debug", disabled, None), ("alert", log_mode, log_alerters)):
+        if not needed:
+            continue
+        copy_path, copy_error = write_rule_copy(rule, only)
+        if copy_path is None:
+            remove_copies()
             result["status"] = STATUS_ERROR
-            result["test_level"] = "Log pattern"
-            result["expected_output"] = "file-log alerter output"
-            result["actual_output"] = isolation_error
+            result["test_level"] = "Log pattern" if log_mode else "Run (no expect)"
+            result["expected_output"] = "file-log alerter output" if log_mode else "a sample run"
+            result["actual_output"] = copy_error
             result["notes"] = error_note("RUN_ERROR")
-            result["notes_detail"] = (
-                f"samples not run: {isolation_error}. CI never runs --alert with the "
-                "rule's full alert list, so other alerters cannot fire."
+            result["notes_detail"] = f"samples not run: {copy_error}." + (
+                " CI never runs --alert with the rule's full alert list, so other alerters cannot fire."
+                if log_mode
+                else ""
             )
             return finish(result)
+        copies[kind] = copy_path
+    if log_mode:
         log_debug(
             "production file-log alerter(s): "
             + ", ".join(f"{a['module']}.{a['matched_class']}" for a in log_alerters)
-            + f" -> --alert on {alert_rule_path.name} (alert: limited to these), isolated log env"
+            + f" -> --alert on {copies['alert'].name} (alert: limited to these), isolated log env"
         )
 
-    timestamp_field = rule_timestamp_field(rule_text)
+    timestamp_field = str(settings.get("timestamp_field") or "@timestamp")
     rule_filters = rule_data.get("filter") if "filter" in rule_data else None
-    aggregation_rule = bool(rule_data.get("aggregation"))
+    aggregation_rule = bool(settings.get("aggregation"))
     work_root = Path(tempfile.mkdtemp(prefix="elastalert-samples-"))
     sample_results = []
     run_errors: list[str] = []
     missing_value_samples: list[str] = []
     text_fields = [
         str(arg)
-        for arg in list(rule_data.get("alert_text_args") or [])
-        + list((rule_data.get("alert_text_kw") or {}).keys())
+        for arg in _as_list(settings.get("alert_text_args") or [])
+        + list(settings["alert_text_kw"] if isinstance(settings.get("alert_text_kw"), dict) else [])
     ]
     missing_text_fields: set = set()
 
@@ -2920,7 +3502,7 @@ def validate_rule(
                         str(prepared["path"]),
                         "--formatted-output",
                         "--stop-error",
-                        str(rule),
+                        str(copies.get("debug", rule)),
                     ],
                     repo_root,
                     timeout,
@@ -2928,7 +3510,9 @@ def validate_rule(
                 record["commands"].append(debug_run["command"])
                 actual["summary"] = debug_run["stdout"]
                 actual["matches"] = matches_from_summary(debug_run["stdout"])
-                actual["alerts"] = count_debug_alerts(debug_run["stderr"], rule_name)
+                actual["alerts"] = count_debug_alerts(
+                    debug_run["stderr"], rule_name_from_summary(debug_run["stdout"]) or rule_name
+                )
                 if "<MISSING VALUE>" in (debug_run["stderr"] or ""):
                     missing_value_samples.append(sample.name)
                     try:
@@ -2952,7 +3536,7 @@ def validate_rule(
                 if log_mode:
                     safe_stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", sample.stem)
                     env_overrides, capture_paths, capture_dirs = build_capture_env(
-                        log_alerters, rule_text, work_root / f"log_{sample_index:03d}_{safe_stem}"
+                        log_alerters, rule_data.get("alert"), work_root / f"log_{sample_index:03d}_{safe_stem}"
                     )
                     alert_run = run_test_rule(
                         [
@@ -2963,7 +3547,7 @@ def validate_rule(
                             "--formatted-output",
                             "--stop-error",
                             "--alert",
-                            str(alert_rule_path),
+                            str(copies["alert"]),
                         ],
                         repo_root,
                         timeout,
@@ -2999,11 +3583,7 @@ def validate_rule(
             sample_results.append(record)
     finally:
         shutil.rmtree(work_root, ignore_errors=True)
-        if alert_rule_path is not None:
-            try:
-                alert_rule_path.unlink()
-            except OSError:
-                pass
+        remove_copies()
 
     kinds: set[str] = set()
     invalid: list[str] = []
@@ -3021,10 +3601,14 @@ def validate_rule(
             "matches": None if None in matches_list else sum(matches_list),
             "log": "\n".join(s["_actual"]["log"] for s in sample_results if s["_actual"]["log"]),
             "summary": "\n".join(s["_actual"]["summary"] for s in sample_results),
+            "filter": combine_filter_info([s["_actual"].get("filter") for s in sample_results]),
         }
         kinds, invalid, mismatches = check_expectation(expectation, combined, log_mode, aggregation_rule)
         names = ", ".join(p.name for p in aggregate_expects)
-        mismatch_details.extend(f"all samples vs {names}: {m}" for m in mismatches)
+        filter_note = describe_filter_result(combined["filter"], explain_kept=True)
+        mismatch_details.extend(
+            f"all samples vs {names}: {m}" + (f" ({filter_note})" if filter_note else "") for m in mismatches
+        )
         for item in sample_results:
             item["match"] = not (invalid or mismatches)
         expected_parts.append(f"{names} (all samples): {describe_expectation(expectation)}")
@@ -3041,7 +3625,7 @@ def validate_rule(
             )
             kinds |= item_kinds
             invalid.extend(f"{Path(item['expect']).name}: {m}" for m in item_invalid)
-            filter_note = describe_filter_result(item["_actual"].get("filter"))
+            filter_note = describe_filter_result(item["_actual"].get("filter"), explain_kept=True)
             mismatch_details.extend(
                 f"{stem}: {m}" + (f" ({filter_note})" if filter_note else "") for m in item_mismatches
             )
@@ -3099,6 +3683,13 @@ def validate_rule(
         result["notes"] = error_notes(["NO_EXPECT"])
         result["notes_detail"] = "sample output shown, not asserted: add expect/<sample>.json"
 
+    if disabled:
+        enabled_note = (
+            "is_enabled is false: ElastAlert does not run this rule in production; "
+            "the samples ran on a copy with is_enabled: true"
+        )
+        detail = result["notes_detail"]
+        result["notes_detail"] = f"{detail}; {enabled_note}" if detail else enabled_note
     if is_new_term_rule(rule_data, result["load_check"]):
         history_note = (
             "new_term offline: no term history is loaded from the cluster, so a value counts as new "
@@ -3115,6 +3706,58 @@ def validate_rule(
         result["notes_detail"] = f"{detail}; {capture_note}" if detail else capture_note
     result["samples"] = sample_results
     return finish(result)
+
+
+def unchecked_rule_row(rule: Path, index: int, rules_dir: Path, repo_root: Path, exc: BaseException) -> dict:
+    """RULE_NOT_CHECKED: an unexpected error on one rule must not stop the report."""
+    log_debug(f"unexpected error on {rule}: {type(exc).__name__}: {exc}")
+    try:
+        rel_rule = rule.relative_to(rules_dir).as_posix()
+    except ValueError:
+        rel_rule = rule.name
+    if isinstance(exc, RecursionError):
+        detail = "nested too deeply, or a YAML anchor that contains itself (&name with *name inside)"
+    else:
+        detail = f"unexpected {type(exc).__name__}: {' '.join(str(exc).split())[:MAX_CELL]}"
+    try:
+        name = rule_display_name(load_rule_data(rule), read_text(rule), rule.stem)
+    except Exception:  # noqa: BLE001
+        name = rule.stem
+    return {
+        "no": index,
+        "rule_name": name,
+        "rule_file": rel_rule,
+        "path": os.path.relpath(rule, repo_root),
+        "test_level": "Static",
+        "schema": None,
+        "load_check": None,
+        "samples": [],
+        "expected_output": "a rule the validator can check",
+        "actual_output": detail,
+        "status": STATUS_ERROR,
+        "notes": error_note("RULE_NOT_CHECKED"),
+        "notes_detail": detail,
+    }
+
+
+def _escape_character(match: "re.Match[str]") -> str:
+    code = ord(match.group())
+    return f"\\x{code:02x}" if code < 256 else f"\\u{code:04x}"
+
+
+# Not valid in XML, or not valid text at all (half of a surrogate pair).
+UNPRINTABLE_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x84\x86-\x9f\ud800-\udfff\ufffe\uffff]")
+
+
+def printable(node):
+    """A copy of report data with such characters written as `\\x07` / `\\ud83d`."""
+    if isinstance(node, str):
+        return UNPRINTABLE_RE.sub(_escape_character, node)
+    if isinstance(node, dict):
+        return {printable(key): printable(value) for key, value in node.items()}
+    if isinstance(node, (list, tuple)):
+        return [printable(value) for value in node]
+    return node
 
 
 def run_schema_tests(
@@ -3193,16 +3836,19 @@ def run_schema_tests(
         case_alerters = (
             custom_alerters if case.get("use_custom_alerters", True) else []
         )
-        result = validate_rule(
-            rule_path,
-            index,
-            rules_dir,
-            validate_dir,
-            repo_root,
-            timeout,
-            config_path,
-            case_alerters,
-        )
+        try:
+            result = validate_rule(
+                rule_path,
+                index,
+                rules_dir,
+                validate_dir,
+                repo_root,
+                timeout,
+                config_path,
+                case_alerters,
+            )
+        except Exception as exc:  # noqa: BLE001
+            result = unchecked_rule_row(rule_path, index, rules_dir, repo_root, exc)
         actual_status = result["status"]
         haystack = " ".join(
             [result.get("notes", ""), result.get("actual_output", "")]
@@ -3236,7 +3882,7 @@ def run_schema_tests(
             "notes_detail": result.get("notes_detail", ""),
             "validator_result": result,
         }
-        results.append(row)
+        results.append(printable(row))
         print(
             f"[schema-test][{row['status']}] {case_id} "
             f"(expected {expected_status}, actual {actual_status}) - {result.get('notes', '')}",
@@ -3715,17 +4361,23 @@ def add_duplicate_logic_issues(results: list[dict], fingerprints: dict) -> None:
         for row in rows:
             other_files = [r["rule_file"] for r in rows if r is not row]
             others = ", ".join(other_files[:3]) + (f" (+{len(other_files) - 3} more)" if len(other_files) > 3 else "")
-            detail = f"same index, type, filter and thresholds as {others}: the same query runs more than once"
+            detail = f"same cluster, index, type, filter and thresholds as {others}: the same query runs more than once"
             if row["status"] == "PASS":
                 row["status"] = "WARN"
             row["notes"] = "; ".join(p for p in (row["notes"], error_note("RULE_DUPLICATE_LOGIC")) if p)
             row["notes_detail"] = "; ".join(p for p in (row["notes_detail"], detail) if p)
 
 
-def add_cross_rule_issues(results: list[dict]) -> None:
-    """DUPLICATE_RULE_NAME: ElastAlert refuses to load two rules with one name."""
+def add_cross_rule_issues(results: list[dict], unnamed: set | None = None) -> None:
+    """DUPLICATE_RULE_NAME: ElastAlert refuses to load two rules with one name.
+
+    `unnamed`: paths of rules without `name:`. ElastAlert names them after
+    their path, so they are never duplicates.
+    """
     by_name: dict[str, list[dict]] = {}
     for row in results:
+        if unnamed and row.get("path") in unnamed:
+            continue
         by_name.setdefault(str(row["rule_name"]), []).append(row)
     for name, rows in by_name.items():
         if len(rows) < 2:
@@ -3909,6 +4561,9 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")  # a file name may not be valid UTF-8
     if args.debug:
         DEBUG = True
     jobs = args.jobs if args.jobs > 0 else min(8, os.cpu_count() or 2)
@@ -3985,7 +4640,10 @@ def main() -> int:
     skips: dict[Path, list[str]] = {}
     for rule in rules:
         missing: list[str] = []
-        check_rule_preflight(read_text(rule), custom_alerters, repo_root, rule_path=rule, missing_out=missing)
+        try:
+            check_rule_preflight(read_text(rule), custom_alerters, repo_root, rule_path=rule, missing_out=missing)
+        except Exception as exc:  # noqa: BLE001 - validate_rule reports it
+            log_debug(f"preflight of {rule.name} stopped: {type(exc).__name__}: {exc}")
         skips[rule] = missing
     static_results = batch_static_check(rules, skips, repo_root, args.timeout, config_path)
     if static_results is None:
@@ -3995,17 +4653,20 @@ def main() -> int:
 
     def run_one(item):
         index, rule = item
-        return validate_rule(
-            rule,
-            index,
-            rules_dir,
-            validate_dir,
-            repo_root,
-            args.timeout,
-            config_path,
-            custom_alerters,
-            static_result=(static_results or {}).get(rule) if static_results is not None else None,
-        )
+        try:
+            return validate_rule(
+                rule,
+                index,
+                rules_dir,
+                validate_dir,
+                repo_root,
+                args.timeout,
+                config_path,
+                custom_alerters,
+                static_result=(static_results or {}).get(rule) if static_results is not None else None,
+            )
+        except Exception as exc:  # noqa: BLE001 - one odd rule must not hide the others
+            return unchecked_rule_row(rule, index, rules_dir, repo_root, exc)
 
     from concurrent.futures import ThreadPoolExecutor
 
@@ -4013,10 +4674,21 @@ def main() -> int:
         results = list(pool.map(run_one, enumerate(rules, start=1)))
     ok(f"{len(rules)} rule(s) validated in {time.time() - started:.1f}s")
 
-    add_cross_rule_issues(results)
-    add_duplicate_logic_issues(results, {os.path.relpath(r, repo_root): logic_fingerprint(load_rule_data(r)) for r in rules})
+    unnamed: set[str] = set()
+    fingerprints: dict[str, str | None] = {}
+    for rule in rules:
+        rel_path = os.path.relpath(rule, repo_root)
+        data = load_rule_data(rule)
+        if data and not str(data.get("name") or "").strip():
+            unnamed.add(rel_path)
+        try:
+            fingerprints[rel_path] = logic_fingerprint(data)
+        except Exception as exc:  # noqa: BLE001 - only this comparison is skipped
+            log_debug(f"duplicate check skipped for {rel_path}: {type(exc).__name__}: {exc}")
+    add_cross_rule_issues(results, unnamed)
+    add_duplicate_logic_issues(results, fingerprints)
     results.extend(orphan_test_data_rows(validate_dir, rules, repo_root))
-    results = sort_report_rows(results)
+    results = sort_report_rows(printable(results))
     for result in results:
         detail = result.get("notes_detail")
         suffix = f" | {detail}" if detail else ""

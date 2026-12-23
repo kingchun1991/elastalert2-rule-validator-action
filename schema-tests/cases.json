@@ -17,6 +17,14 @@
       "description": "term with ':', wildcard '*', range date math and valid query_string syntax are not flagged"
     },
     {
+      "id": "filter_field_shapes_ok",
+      "category": "positive",
+      "title": "Keyword sub-field, object array and must_not",
+      "rule": "rules/filter_field_shapes_ok.yml",
+      "expect_status": "PASS",
+      "description": "The filter simulation finds level.keyword and items.name in the sample, and must_not excludes a document"
+    },
+    {
       "id": "empty_alert",
       "category": "alert",
       "title": "Empty alert list",
@@ -93,6 +101,17 @@
         "FILTER_QUERY_SYNTAX"
       ],
       "description": "Unescaped '/' opens an unterminated regex"
+    },
+    {
+      "id": "filter_query_string_operator",
+      "category": "special-characters",
+      "title": "query_string that ends with AND",
+      "rule": "rules/filter_query_string_operator.yml",
+      "expect_status": "ERROR",
+      "expect_note_contains": [
+        "FILTER_QUERY_SYNTAX"
+      ],
+      "description": "Balanced brackets and quotes are not enough: Elasticsearch refuses an operator without a term, and an unescaped ':' in a value"
     },
     {
       "id": "filter_match_phrase_punctuation",

@@ -42,31 +42,78 @@ def filter_findings(filters):
     return errors, warnings
 
 
-class AlertBlockTests(unittest.TestCase):
-    def test_indentless_list_is_part_of_alert_block(self):
-        rule = textwrap.dedent(
-            """\
-            name: r
-            alert:
-            - custom_filters.file_log_alerter.FileLogAlerter:
-                log_severity: CRITICAL
-            - email
-            email: ["a@example.com"]
-            """
+class AlertEntryTests(unittest.TestCase):
+    CLASS = "custom_filters.file_log_alerter.FileLogAlerter"
+
+    def test_names_and_options(self):
+        alerts = [{self.CLASS: {"log_severity": "CRITICAL"}}, "email", None, {}]
+        self.assertEqual(
+            [(name, options) for name, options, _entry in v.alert_entries(alerts)],
+            [(self.CLASS, {"log_severity": "CRITICAL"}), ("email", {})],
         )
-        block = v.extract_alert_block(rule)
-        self.assertIn("FileLogAlerter", block)
-        self.assertIn("- email", block)
-        self.assertNotIn("email: [", block)
-        self.assertEqual(len(v.select_custom_alerters(rule, [LOG_ALERTER])), 1)
+        self.assertEqual([name for name, _o, _e in v.alert_entries("email")], ["email"])
+        self.assertEqual(v.alert_entries(None), [])
 
-    def test_same_class_name_in_other_module_is_not_selected(self):
-        rule = "alert:\n  - custom_filters.other_log_alerter.FileLogAlerter: {}\n"
-        self.assertEqual(v.select_custom_alerters(rule, [LOG_ALERTER]), [])
+    def test_alerter_is_selected_by_its_full_name(self):
+        for alerts in ([{self.CLASS: {}}, "email"], [self.CLASS], self.CLASS, {self.CLASS: None}):
+            selected = v.select_custom_alerters(alerts, [LOG_ALERTER])
+            self.assertEqual([a["matched_class"] for a in selected], ["FileLogAlerter"], alerts)
+        # Another module with the same class name; a bare name, which ElastAlert cannot import.
+        for alerts in ([{"custom_filters.other_log_alerter.FileLogAlerter": {}}], ["FileLogAlerter"], [], None):
+            self.assertEqual(v.select_custom_alerters(alerts, [LOG_ALERTER]), [], alerts)
 
-    def test_bare_class_name_still_matches(self):
-        rule = "alert:\n  - FileLogAlerter\n"
-        self.assertEqual(len(v.select_custom_alerters(rule, [LOG_ALERTER])), 1)
+    def test_log_variable_named_in_the_options(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        env, paths, dirs = v.build_capture_env(
+            [LOG_ALERTER], [{self.CLASS: {"file_log_path_env": "OTHER_LOG", "x_log_dir_env": "OTHER_DIR"}}], tmp
+        )
+        self.assertEqual(set(env), {"FILE_ALERT_LOG_PATH", "OTHER_LOG", "OTHER_DIR"})
+        self.assertEqual((len(paths), len(dirs)), (2, 1))
+
+
+class CustomModuleTests(unittest.TestCase):
+    """Alerters in a package: re-exported, renamed, or with another base class name."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.root, ignore_errors=True))
+        self.package = self.root / "team_alerts"
+        (self.package / "sub").mkdir(parents=True)
+        for name, source in {
+            "file_log.py": "from elastalert.alerts import Alerter\nLOG_PATH_ENV = 'TEAM_LOG'\nclass FileLogAlerter(Alerter):\n    pass\n",
+            "notify.py": "from elastalert.alerts import Alerter as Base\nclass TeamNotifier(Base):\n    pass\nRenamed = TeamNotifier\n",
+            "plain_log.py": "TEAM_LOG_DIR_ENV = 'TEAM_DIR'\ntry:\n    from x import Base\nexcept ImportError:\n    Base = object\nclass Writer(Base):\n    pass\n",
+            "__init__.py": "from .file_log import FileLogAlerter\nfrom team_alerts.file_log import FileLogAlerter as TeamLog\n",
+            "sub/__init__.py": "from ..file_log import *\n",
+            "broken.py": "class X(:\n",
+        }.items():
+            (self.package / name).write_text(source)
+        self.alerters = v.discover_custom_alerters(self.package)
+
+    def test_log_alerters_are_found_under_every_name(self):
+        for name, variable in {
+            "team_alerts.file_log.FileLogAlerter": "TEAM_LOG",
+            "team_alerts.FileLogAlerter": "TEAM_LOG",
+            "team_alerts.TeamLog": "TEAM_LOG",
+            "team_alerts.sub.FileLogAlerter": "TEAM_LOG",
+            "team_alerts.plain_log.Writer": "TEAM_DIR",
+        }.items():
+            selected = v.select_custom_alerters([name], self.alerters)
+            self.assertEqual([a["log_path_env"] or a["log_dir_env"] for a in selected], [variable], name)
+
+    def test_only_an_absent_class_is_missing(self):
+        elsewhere = Path(tempfile.gettempdir())
+        for name, found in {
+            "team_alerts.notify.TeamNotifier": True,
+            "team_alerts.notify.Renamed": True,
+            "team_alerts.TeamLog": True,
+            "team_alerts.broken.X": True,  # the load check reports the syntax error
+            "team_alerts.notify.Missing": False,
+            "team_alerts.nope.TeamNotifier": False,
+            "no_such_package.x.Y": False,
+        }.items():
+            self.assertEqual(v._custom_alerter_available(name, self.alerters, elsewhere), found, name)
 
 
 class FilterPolicyTests(unittest.TestCase):
@@ -91,9 +138,34 @@ class FilterPolicyTests(unittest.TestCase):
             self.assertEqual(filter_findings([{"query_string": {"query": query}}]), ([], []), query)
 
     def test_query_string_syntax_errors_fail(self):
-        for query in ("path:/var/log/app.log", 'msg:"disk full', "(a OR b", "a OR b)", "x:[1 TO 5"):
+        for query, reason in (
+            ("path:/var/log/app.log", "path:"),
+            ("path:/var", "never closed"),
+            ('msg:"disk full', "unbalanced '\"'"),
+            ("(a OR b", "'(' without matching ')'"),
+            ("a OR b)", "')' without matching '('"),
+            ("x:[1 TO 5", "unbalanced range brackets"),
+            ("x:[1 5]", "needs 'TO'"),
+            ("level:error AND", "nothing after 'AND'"),
+            ("AND level:error", "no search term before 'AND'"),
+            ("level:", "no value after 'level:'"),
+            ("time:12:30", "escape it as '\\:'"),
+            ("()", "empty parentheses"),
+            ("a^", "must be followed by a number"),
+        ):
             errors, _ = filter_findings([{"query": {"query_string": {"query": query}}}])
             self.assertTrue(errors, query)
+            if reason != "path:":
+                self.assertIn(reason, errors[0], query)
+
+    def test_match_on_a_keyword_field_is_literal(self):
+        for f in (
+            [{"match": {"path.keyword": "/var/log/app"}}],
+            [{"match_phrase": {"path.raw": {"query": "a|b"}}}],
+            [{"multi_match": {"query": "a|b", "fields": ["x.keyword^2", "y.raw"]}}],
+        ):
+            self.assertEqual(filter_findings(f), ([], []), f)
+        self.assertTrue(filter_findings([{"multi_match": {"query": "a|b", "fields": ["x.keyword", "y"]}}])[1])
 
     def test_query_string_regex_warns(self):
         errors, warnings = filter_findings([{"query_string": {"query": "name:/joh?n/"}}])
@@ -180,10 +252,6 @@ class SampleDataTests(unittest.TestCase):
 
     def test_good_sample(self):
         self.assertEqual(v.sample_data_problem(self._sample([{"ts": "2026-01-01T00:00:00Z"}]), "ts"), "")
-
-    def test_rule_timestamp_field(self):
-        self.assertEqual(v.rule_timestamp_field('timestamp_field: "event.created"\n'), "event.created")
-        self.assertEqual(v.rule_timestamp_field("name: x\n"), "@timestamp")
 
 
 class ReportTests(unittest.TestCase):
@@ -362,6 +430,8 @@ class LoadCheckTests(unittest.TestCase):
         self.assertTrue(self.filter_load([{"wildcard": {"message": {"value": "?rror"}}}])[0])
         self.assertTrue(self.filter_load([{"query_string": {"query": "host:*web AND level:ERROR"}}])[0])
         self.assertTrue(self.filter_load([{"query_string": {"query": "*timeout*"}}])[0])
+        self.assertTrue(self.filter_load([{"query_string": {"query": "level:error -*timeout"}}])[0])
+        self.assertTrue(self.filter_load([{"query_string": {"query": "level:(?rror OR warn)"}}])[0])
 
     def test_trailing_wildcard_exists_and_quoted_are_fine(self):
         for filters in (
@@ -369,6 +439,8 @@ class LoadCheckTests(unittest.TestCase):
             [{"query_string": {"query": "host:web-* AND _exists_:user AND field:*"}}],
             [{"query_string": {"query": 'msg:"*literal*"'}}],
             [{"query_string": {"query": "*:*"}}],
+            [{"query_string": {"query": "host:web-*.example.com AND pod:app-*-prod"}}],
+            [{"query_string": {"query": "path:a\\/*b"}}],
             [{"prefix": {"host": "w"}}],
         ):
             self.assertEqual(self.filter_load(filters), ([], []), filters)
@@ -390,6 +462,11 @@ class LoadCheckTests(unittest.TestCase):
         self.assertEqual(self.codes({**base, "filter": []}), {"RULE_NO_FILTER"})
         self.assertEqual(self.codes({**base, "filter": [], "use_count_query": True}), set())
         self.assertEqual(self.codes({**base, "filter": [], "type": "metric_aggregation"}), set())
+        # ElastAlert adds a filter from `blacklist`; one from `whitelist` excludes only its values.
+        self.assertEqual(self.codes({**base, "filter": [], "type": "blacklist", "blacklist": ["root"]}), set())
+        listed = {**base, "filter": [], "type": "blacklist", "blacklist": ["root"], "filter_by_list": False}
+        self.assertEqual(self.codes(listed), {"RULE_NO_FILTER"})
+        self.assertEqual(self.codes({**base, "filter": [], "type": "whitelist", "whitelist": ["root"]}), {"RULE_NO_FILTER"})
         self.assertEqual(self.codes({**base, "index": "*"}), {"RULE_INDEX_TOO_BROAD"})
         self.assertEqual(self.codes({**base, "index": "*logs*"}), {"RULE_INDEX_TOO_BROAD"})
         self.assertEqual(self.codes({**base, "index": "app-logs-*,*:app-logs-*,-app-logs-old"}), set())
@@ -412,8 +489,11 @@ class FilterSimulationTests(unittest.TestCase):
         self.assertEqual((result, missing), (v.NO_MATCH, {"levle"}))
 
     def test_term_is_lenient_on_case_and_text_tokens(self):
-        for doc in ({"level": "ERROR"}, {"level": "error"}, {"level": "db ERROR timeout"}, {"level": ["INFO", "ERROR"]}):
+        for doc in ({"level": "ERROR"}, {"level": ["INFO", "ERROR"]}):
             self.assertEqual(self.run_filter([{"term": {"level": "ERROR"}}], doc)[0], v.MATCH, doc)
+        # It depends on the mapping: the document is kept.
+        for doc in ({"level": "error"}, {"level": "db ERROR timeout"}):
+            self.assertEqual(self.run_filter([{"term": {"level": "ERROR"}}], doc)[0], v.UNKNOWN, doc)
         self.assertEqual(self.run_filter([{"term": {"level": "ERROR"}}], {"level": "INFO"})[0], v.NO_MATCH)
         self.assertEqual(self.run_filter([{"term": {"code": {"value": 500}}}], {"code": 500})[0], v.MATCH)
 
@@ -440,10 +520,71 @@ class FilterSimulationTests(unittest.TestCase):
     def test_bool_is_conservative(self):
         doc = {"level": "ERROR", "env": "prod"}
         self.assertEqual(self.run_filter([{"bool": {"must_not": [{"term": {"env": "dev"}}]}}], doc)[0], v.MATCH)
-        # must_not of a possible match stays uncertain: the document is kept
-        self.assertEqual(self.run_filter([{"bool": {"must_not": [{"term": {"env": "prod"}}]}}], doc)[0], v.UNKNOWN)
+        # must_not of a match removes the document; of an undecided clause it stays
+        self.assertEqual(self.run_filter([{"bool": {"must_not": [{"term": {"env": "prod"}}]}}], doc)[0], v.NO_MATCH)
+        self.assertEqual(self.run_filter([{"bool": {"must_not": [{"query_string": {"query": "prod"}}]}}], doc)[0], v.UNKNOWN)
+        self.assertEqual(self.run_filter([{"bool": {"must_not": [{"exists": {"field": "user"}}]}}], doc), (v.MATCH, set()))
         self.assertEqual(self.run_filter([{"bool": {"should": [{"term": {"env": "dev"}}, {"term": {"env": "uat"}}]}}], doc)[0], v.NO_MATCH)
         self.assertEqual(self.run_filter([{"bool": {"must": [{"term": {"level": "ERROR"}}], "should": [{"term": {"env": "dev"}}]}}], doc)[0], v.MATCH)
+
+    def test_field_lookup(self):
+        """Fields are found the way Elasticsearch flattens a document."""
+        doc = {
+            "level": "error", "status": 500, "none": None, "long": "x" * 300, "items": [{"name": "disk"}, {"name": "cpu"}],
+            "k8s": {"labels.app": "web"}, "host.name": "db-1", "empty": {}, "when": "2026-01-02T00:00:00Z",
+        }
+        for field, expected in {
+            "items.name": (["disk", "cpu"], "field"), "k8s.labels.app": (["web"], "field"), "host": ([{"name": "db-1"}], "field"),
+            "level.keyword": (["error"], "keyword"), "level.english": (["error"], "other"), "none": ([], "field"),
+            "_index": ([], "meta"), "nope": ([], "missing"), "nope.keyword": ([], "missing"), "k8s.keyword": ([], "missing"),
+        }.items():
+            self.assertEqual(v.lookup_field(doc, field), expected, field)
+        for query, expected in (
+            ({"term": {"level.keyword": "error"}}, v.MATCH), ({"term": {"level.keyword": "ERROR"}}, v.NO_MATCH),
+            ({"term": {"items.name.keyword": "cpu"}}, v.MATCH), ({"exists": {"field": "none"}}, v.NO_MATCH),
+            ({"exists": {"field": "empty"}}, v.NO_MATCH), ({"exists": {"field": "host"}}, v.MATCH),
+            ({"exists": {"field": "level.keyword"}}, v.MATCH), ({"exists": {"field": "long.keyword"}}, v.UNKNOWN),
+            ({"term": {"status.keyword": "500"}}, v.UNKNOWN), ({"term": {"_index": "app-1"}}, v.UNKNOWN),
+            ({"term": {"when.keyword": "2026-01-02T00:00:00Z"}}, v.UNKNOWN),
+        ):
+            self.assertEqual(self.run_filter([query], doc)[0], expected, query)
+
+    def test_values_depend_on_the_type(self):
+        cases = [
+            ({"term": {"a": "true"}}, True, v.MATCH), ({"term": {"a": "true"}}, False, v.NO_MATCH),
+            ({"term": {"a": "1"}}, 1.0, v.MATCH), ({"term": {"a": "10.0.0.0/8"}}, "10.1.2.3", v.MATCH),
+            ({"term": {"a": "10.0.0.0/8"}}, "192.168.1.1", v.NO_MATCH), ({"exists": {"field": "a"}}, "", v.MATCH),
+            ({"wildcard": {"a": "a\\*b*"}}, "a*bcd", v.MATCH), ({"wildcard": {"a": "a\\*b*"}}, "axbcd", v.NO_MATCH),
+            ({"regexp": {"a": "^error"}}, "error", v.NO_MATCH), ({"regexp": {"a": "err(or)?"}}, "error", v.MATCH),
+            ({"match": {"a": "失敗"}}, "數據庫連接失敗", v.MATCH), ({"match_phrase": {"a": "連接 失敗"}}, "數據庫連接失敗", v.MATCH),
+            ({"match": {"a": "成功"}}, "數據庫連接失敗", v.NO_MATCH), ({"match": {"a": {"query": "timeot", "fuzziness": "AUTO"}}}, "timeout", v.UNKNOWN),
+            ({"match": {"a": {"query": "disk full", "operator": "and"}}}, ["disk", "full"], v.MATCH),
+            ({"range": {"a": {"gt": "2026-01-02"}}}, "2026-01-03T00:00:00Z", v.MATCH), ({"range": {"a": {"lt": 5}}}, 5, v.NO_MATCH),
+            ({"range": {"a": {"gte": "10.0.0.0", "lte": "10.255.255.255"}}}, "10.9.9.9", v.MATCH),
+        ]
+        for query, value, expected in cases:
+            self.assertEqual(self.run_filter([query], {"a": value})[0], expected, (query, value))
+
+    def test_minimum_should_match(self):
+        doc = {"level": "error", "env": "prod"}
+        yes, no = {"term": {"level": "error"}}, {"term": {"level": "warn"}}
+        for body, expected in (
+            ({"should": [yes, no], "minimum_should_match": 1}, v.MATCH), ({"should": [yes, no], "minimum_should_match": 2}, v.NO_MATCH),
+            ({"should": [yes, no], "minimum_should_match": -1}, v.MATCH), ({"should": [yes, no], "minimum_should_match": "50%"}, v.UNKNOWN),
+            ({"filter": [yes], "should": [no]}, v.MATCH), ({"filter": [yes], "should": [no], "minimum_should_match": 1}, v.NO_MATCH),
+            ({}, v.MATCH),
+        ):
+            self.assertEqual(self.run_filter([{"bool": body}], doc)[0], expected, body)
+
+    def test_kept_documents_are_explained_in_a_mismatch(self):
+        info = v.filter_documents([{"level": "error"}], [{"query_string": {"query": "level:warn"}}])
+        self.assertEqual(v.describe_filter_result(info), "")
+        self.assertIn("1 of 1 sample document(s) kept", v.describe_filter_result(info, explain_kept=True))
+        other = v.filter_documents([{"level": "error"}], [{"term": {"levle": "error"}}])
+        self.assertEqual(
+            v.combine_filter_info([info, other, None]),
+            {"excluded": 1, "uncertain": 1, "total": 2, "fields_not_in_sample": []},
+        )
 
     def test_filter_documents_summary(self):
         docs = [{"level": "ERROR"}, {"level": "INFO"}]
@@ -463,6 +604,24 @@ class VerifiedGapTests(unittest.TestCase):
         self.assertTrue(all("abcdef" not in f and "s3cr3t" not in f for f in findings))
         self.assertEqual(v.secret_findings({"slack_webhook_url": "${SLACK_WEBHOOK_URL}", "jira_password": "$JIRA_PW"}), [])
 
+    def test_words_are_not_secrets_but_dollar_signs_do_not_hide_them(self):
+        for rule in (
+            {"name": "Token validation failures", "description": "Bearer authentication problems"},
+            {"alert_subject": "Basic monitoring alert", "alert_text": "Splunk forwarder is down"},
+            {"alert_text": "Bearer abcdef0123456789"},  # a text shown to people, not a header
+            {"category": "Token expired-sessions"},
+            {"http_post_headers": {"X-Auth": "Bearer ${TOKEN}", "X-Other": "Bearer $token"}},
+            {"jira_password": "$JIRA_PW", "smtp_password": "${A}-$B1", "x_token": "prefix-$token"},
+        ):
+            self.assertEqual(v.secret_findings(rule), [], rule)
+        for rule in (
+            {"http_post_headers": {"X-Auth": "Bearer abcdef0123456789"}},
+            {"http_post_headers": {"X-Auth": "Basic dXNlcjpwYXNzd29yZA=="}},
+            {"kibana_password": "S3cr$et!pass"},
+            {"kibana_password": "Pa$$word"},
+        ):
+            self.assertEqual(len(v.secret_findings(rule)), 1, rule)
+
     def test_aggregation_rules_cannot_assert_alerts(self):
         actual = {"alerts": 0, "matches": 1, "log": "", "summary": ""}
         _, invalid, _ = v.check_expectation(v.parse_expectation('{"alerts": 1}'), actual, False, aggregation_rule=True)
@@ -476,6 +635,14 @@ class VerifiedGapTests(unittest.TestCase):
         c = dict(a, name="c", filter=[{"term": {"level": "WARN"}}])
         self.assertEqual(v.logic_fingerprint(a), v.logic_fingerprint(b))
         self.assertNotEqual(v.logic_fingerprint(a), v.logic_fingerprint(c))
+        self.assertIsNone(v.logic_fingerprint(dict(a, is_enabled=False)))  # never queried
+        for key, value in {"es_host": "other", "min_percentage": 10, "query_delay": {"minutes": 1}, "bucket_interval": {"minutes": 1}}.items():
+            self.assertNotEqual(v.logic_fingerprint(a), v.logic_fingerprint({**a, key: value}), key)
+        # Any option can matter to a custom rule type, and keys may be numbers.
+        custom = dict(a, type="my.rules.Custom")
+        self.assertEqual(v.logic_fingerprint(custom), v.logic_fingerprint(dict(custom, name="x", alert=["email"])))
+        self.assertNotEqual(v.logic_fingerprint(custom), v.logic_fingerprint(dict(custom, my_option=5)))
+        self.assertTrue(v.logic_fingerprint(dict(a, filter=[{"bool": {1: "x", "must": []}}])))
         rows = [{"rule_name": n, "rule_file": f"{n}.yml", "path": f"rules/{n}.yml", "status": "PASS", "notes": "", "notes_detail": ""} for n in "abc"]
         v.add_duplicate_logic_issues(rows, {f"rules/{n}.yml": v.logic_fingerprint(d) for n, d in zip("abc", (a, b, c))})
         self.assertEqual([r["status"] for r in rows], ["WARN", "WARN", "PASS"])
@@ -552,12 +719,20 @@ class ReviewFixTests(unittest.TestCase):
                 socket.getaddrinfo("es.example.com", 9200)
             except OSError as exc:
                 print("blocked", exc)
+            datagram = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            for send in (lambda: datagram.sendto(b"x", ("127.0.0.1", 9)), lambda: datagram.sendmsg([b"x"], [], 0, ("127.0.0.1", 9))):
+                try:
+                    send()
+                except OSError as exc:
+                    print("blocked", exc)
             a, b = socket.socketpair()
+            a.sendmsg([b"y"])
             print("unix sockets", a.family == getattr(socket, "AF_UNIX", None))
             """
         )
         proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30, check=False)
-        self.assertEqual(proc.stdout.count("blocked network access is disabled during offline rule validation"), 3, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stdout.count("blocked network access is disabled during offline rule validation"), 5, proc.stdout + proc.stderr)
+        self.assertIn("unix sockets True", proc.stdout)
         self.assertEqual(v.extract_error_detail(
             "ERROR:elastalert:Traceback (most recent call last):\n"
             "urllib.error.URLError: <urlopen error network access is disabled during offline rule validation>"
@@ -585,6 +760,40 @@ class ReviewFixTests(unittest.TestCase):
         self.assertEqual(sum(line.startswith("::error ") for line in lines), 10)
         self.assertEqual(sum(line.startswith("::warning ") for line in lines), 1)
         self.assertIn("2 more ERROR and 0 more WARN", lines[-1])
+
+
+class OddDataTests(unittest.TestCase):
+    """One odd rule or sample must not stop the report or break a report file."""
+
+    def test_unprintable_characters_are_escaped(self):
+        self.assertEqual(
+            v.printable({"a": ["x\x07\ud800y\n", 1, None]}), {"a": ["x\\x07\\ud800y\n", 1, None]}
+        )
+
+    def test_unexpected_error_becomes_a_row(self):
+        rules = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(rules, ignore_errors=True))
+        (rules / "r.yml").write_text("name: odd\n")
+        row = v.unchecked_rule_row(rules / "r.yml", 1, rules, rules, ValueError("boom\nx"))
+        self.assertEqual((row["status"], v.issue_codes(row)), ("ERROR", ["RULE_NOT_CHECKED"]))
+        self.assertIn("ValueError: boom x", row["notes_detail"])
+        self.assertIn("RULE_NOT_CHECKED", v.ERROR_BY_CODE)
+
+    def test_source_that_is_not_an_object(self):
+        sample = Path(tempfile.mkdtemp()) / "s.json"
+        self.addCleanup(lambda: __import__("shutil").rmtree(sample.parent, ignore_errors=True))
+        sample.write_text('{"hits": {"hits": [{"_source": [1]}]}}')
+        self.assertIn("not a JSON object", v.load_sample_documents(sample)[2])
+
+    def test_rules_without_a_name_are_not_duplicates(self):
+        rows = [
+            {"rule_name": "x", "rule_file": f"{d}/x.yml", "path": f"rules/{d}/x.yml", "status": "PASS", "notes": "", "notes_detail": ""}
+            for d in "ab"
+        ]
+        v.add_cross_rule_issues(rows, {"rules/a/x.yml", "rules/b/x.yml"})
+        self.assertEqual([r["status"] for r in rows], ["PASS", "PASS"])
+        v.add_cross_rule_issues(rows)
+        self.assertEqual([r["status"] for r in rows], ["ERROR", "ERROR"])
 
 
 def mock_env(values: dict):
@@ -639,8 +848,8 @@ class YamlTests(unittest.TestCase):
             email: ["ops@example.com"]
             """,
         )
-        selected = v.select_custom_alerters(rule.read_text(), [LOG_ALERTER])
-        copy, error = v.write_alert_only_rule(rule, selected)
+        selected = v.select_custom_alerters(v.load_rule_data(rule)["alert"], [LOG_ALERTER])
+        copy, error = v.write_rule_copy(rule, selected)
         self.addCleanup(lambda: copy and copy.exists() and copy.unlink())
         self.assertEqual(error, "")
         data = __import__("yaml").safe_load(copy.read_text())
@@ -649,6 +858,42 @@ class YamlTests(unittest.TestCase):
             [{"custom_filters.file_log_alerter.FileLogAlerter": {"log_severity": "CRITICAL"}}],
         )
         self.assertEqual(data["name"], "r")
+
+    def test_copy_uses_imported_alerts_and_is_enabled(self):
+        self.write("shared.config", "alert:\n- custom_filters.file_log_alerter.FileLogAlerter\n- email\nname: From import\n")
+        rule = self.write("rules/r.yml", "import: ../shared.config\ntype: any\nindex: x\nis_enabled: false\n")
+        data = v.load_rule_data(rule)
+        self.assertEqual(v.rule_display_name(data, rule.read_text(), "r"), "From import")
+        self.assertTrue(v.is_disabled(data))
+        for alerters, kept in ((v.select_custom_alerters(data["alert"], [LOG_ALERTER]), 1), (None, 2)):
+            copy, error = v.write_rule_copy(rule, alerters)
+            self.addCleanup(copy.unlink)
+            merged = v.load_rule_data(copy)
+            self.assertEqual((error, merged["is_enabled"], len(merged["alert"])), ("", True, kept))
+
+    def test_read_only_rules_folder(self):
+        from unittest import mock
+
+        rule = self.write("rules/r.yml", "name: r\ntype: any\nindex: x\nis_enabled: false\nalert: [debug]\n")
+        with mock.patch.object(Path, "write_text", side_effect=OSError(30, "Read-only file system")):
+            copy, error = v.write_rule_copy(rule, None)
+        self.assertIsNone(copy)
+        self.assertIn("Read-only file system", error)
+        self.assertIn("must be writable", error)
+
+    def test_names(self):
+        for text, name in (
+            ("name: ' a b '\n", "a b"), ("name: 5\n", "5"), ("type: any\nx:\n  name: nested\n", "stem"),
+            ("name: 'broken yaml' # c\nx: [\n", "'broken yaml' # c".split(" #")[0]), ("x: [\n", "stem"),
+        ):
+            rule = self.write("stem.yml", text)
+            self.assertEqual(v.rule_display_name(v.load_rule_data(rule), text, "stem"), name, text)
+
+    def test_config_settings_are_rule_defaults(self):
+        config = self.write("config.yaml", "timestamp_field: event_time\naggregation: {minutes: 5}\n")
+        self.assertEqual(v.config_defaults(config)["timestamp_field"], "event_time")
+        self.assertEqual(v.config_defaults(self.write("bad.yaml", "a: [\n")), {})
+        self.assertEqual(v.config_defaults(self.write("list.yaml", "- a\n")), {})
 
     def test_validate_rule_never_runs_full_alert_list(self):
         """End to end with a stub elastalert-test-rule that records what it ran."""

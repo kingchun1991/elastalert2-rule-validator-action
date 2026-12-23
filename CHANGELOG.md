@@ -1,5 +1,56 @@
 # Changelog
 
+## v1.0.3
+
+Fewer false alarms, and broken rules that used to pass. Every fix has a test,
+including recorded answers of OpenSearch 2.19.1 and Elasticsearch 8.19.26.
+
+Correct rules that got an ERROR or a WARN:
+
+- Filter simulation: `.keyword` / `.raw` sub-fields, words inside text
+  (`wildcard`, `prefix`, `regexp`), arrays of objects, dotted keys, booleans and
+  numbers written as text, IP ranges (`10.0.0.0/8`), escaped wildcards, empty
+  strings, `case_insensitive`, `fuzziness`, `slop`, `minimum_should_match`,
+  Chinese and Japanese text, and `_index`.
+- `must_not` now excludes documents, so a sample that expects 0 alerts works.
+- `query_string`: `host:web-*.example.com` is not a leading wildcard.
+- `RULE_PLAINTEXT_SECRET`: names and texts such as "Token validation failures"
+  or "Basic monitoring alert" are not secrets.
+- `name`, `timestamp_field` and `alert` from an `import:` file, and rule
+  defaults from `config.yaml`, are used in the sample run.
+- A disabled rule (`is_enabled: false`) can have samples: they run on an
+  enabled copy.
+- Rules without `name:` that have the same file name in two folders are not
+  duplicates.
+- Custom alerters: a commented-out entry is ignored; a class imported in
+  `__init__.py`, renamed, or with another base class name is found.
+- `RULE_NO_FILTER`: a rule with a `blacklist` has a filter (ElastAlert adds it).
+- `RULE_DUPLICATE_LOGIC`: compares every setting that changes the query or the
+  match (`es_host`, `min_percentage`, `query_delay`, ...) and skips disabled
+  rules.
+- `FILTER_SPECIAL_CHAR`: not for `match` on a `.keyword` field.
+
+Broken rules that passed:
+
+- `query_string` texts the cluster refuses, for example `level:error AND`,
+  `time:12:30`, `level:`, `()` or `[timeout]`. The check now follows the
+  grammar of Lucene's query parser.
+- Two rules with the same name when the name comes from an imported file.
+- Secrets that contain a `$` (`S3cr$et!pass`).
+
+Safety:
+
+- One odd rule or sample can no longer stop the report. An unexpected error is
+  that rule's own ERROR, `RULE_NOT_CHECKED`, and unprintable characters no
+  longer break the JUnit file.
+- `fetch_repo.py` does not send the token to another host after a redirect.
+- The offline guard also blocks UDP.
+
+For maintainers: `tests/test_end_to_end.py`, `tests/test_engine_answers.py`,
+`scripts/check_engine_answers.py` (asks another engine version the same
+questions) and two new self-test cases (28 now). The reusable workflow runs
+action `v1.0.3`.
+
 ## v1.0.2
 
 Self-tests in debug mode, and every number in the reports checked.

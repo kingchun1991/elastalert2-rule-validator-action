@@ -1,0 +1,15 @@
+[
+  {
+    "@timestamp": "2026-01-05T10:00:00Z",
+    "level": "ERROR",
+    "env": "prod",
+    "items": [
+      {
+        "name": "disk"
+      },
+      {
+        "name": "cpu"
+      }
+    ]
+  }
+]
